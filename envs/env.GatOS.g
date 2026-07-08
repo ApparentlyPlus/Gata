@@ -53,6 +53,13 @@
     static inline void* _env_alloc(size_t n) { (void)n; return ((void*)0); }
     static inline void  _env_free(void* p)   { (void)p; }
     #endif
+    static inline int _env_format(char* buf, size_t n, char* fmt, int kind, uint64_t bits) {
+        union { uint64_t u; double d; } x; x.u = bits;
+        if (kind == 2) return ksnprintf(buf, n, fmt, x.d);
+        if (kind == 1) return ksnprintf(buf, n, fmt, (unsigned long long)bits);
+        if (kind == 3) return ksnprintf(buf, n, fmt, (const char*)(uintptr_t)bits);
+        return ksnprintf(buf, n, fmt, (long long)(int64_t)bits);
+    }
     static inline void  _env_write(const char* d, int n) { kprintf("%.*s", n, d); }
     static inline int   _env_read(char* buf, int max) {
         int i = 0, ch = -1;
@@ -61,15 +68,12 @@
     }
     static inline void  _env_tty_clear(void)   { console_clear(CONSOLE_COLOR_BLACK); }
     static inline void  _env_tty_cursor(int v) { console_enable_cursor(v); }
-    // Match the user-realm TTY_CTRL_GET_DIMS syscall (kernel/sys/syscall.c), which
-    // reports content height (total rows minus the sticky header) instead of raw
-    // console_get_height() — a foreground user process's tty gets a non-zero
-    // header_rows (see process_create's tty_header_init call), so without this the
-    // same Gata program would see a taller screen in the kernel realm than in the
-    // user realm it's actually meant to run in.
     static inline long  _env_tty_dims(void) {
+        size_t header_rows = 0;
+        #ifdef GATA_CAP_THREADS
         extern tty_t* volatile active_tty;
-        size_t header_rows = (active_tty && active_tty->console) ? active_tty->console->header_rows : 0;
+        if (active_tty && active_tty->console) header_rows = active_tty->console->header_rows;
+        #endif
         return ((long)(console_get_height() - header_rows) << 32) | (long)console_get_width();
     }
     static inline void  _env_tty_color(int fg, int bg) { console_set_color((uint8_t)fg, (uint8_t)bg); }
