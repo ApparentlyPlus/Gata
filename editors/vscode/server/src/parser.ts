@@ -505,6 +505,529 @@ export class Parser {
 
   // #endregion
 
+  // #region Process and thread
 
-  // TODO: parse process/thread/class/enum decls, statements, and expressions
+  private parseProcessDeclTop(): void {
+    let mode = 'foreground';
+    let modeExplicit = false;
+    if (this.at(TK.Foreground)) { mode = 'foreground'; modeExplicit = true; this.advance(); }
+    else if (this.at(TK.Background)) { mode = 'background'; modeExplicit = true; this.advance(); }
+    this.expect(TK.Process);
+    const name = this.expect(TK.Ident).value;
+    if (this.try_(TK.Colon)) {
+      if (modeExplicit) this.fail(`'${name}': mode specified twice`, Codes.BadDeclHeader);
+      if (this.at(TK.Foreground)) { mode = 'foreground'; modeExplicit = true; this.advance(); }
+      else if (this.at(TK.Background)) { mode = 'background'; modeExplicit = true; this.advance(); }
+      else this.fail(`expected 'foreground' or 'background' after ':', found ${this.found()}`, Codes.BadDeclHeader);
+    }
+    if (!modeExplicit)
+      this.fail(
+        `'${name}': process declaration is missing a foreground/background mode -- write 'foreground process ${name}' or 'background process ${name}'`,
+        Codes.MissingProcessMode,
+      );
+    this.expect(TK.LBrace);
+    while (!this.at(TK.RBrace) && !this.at(TK.EOF)) this.parseThreadDecl();
+    this.expect(TK.RBrace);
+  }
+
+  private parseThreadDecl(): void {
+    if (this.at(TK.Foreground)) this.advance();
+    else if (this.at(TK.Background)) this.advance();
+    if (!this.at(TK.Thread)) this.fail("a process body may only contain 'thread' declarations", Codes.BadDeclHeader);
+    this.advance();
+    this.expect(TK.Ident);
+    this.expect(TK.LBrace);
+    this.parseThreadEntry();
+    if (!this.at(TK.RBrace)) this.fail("a thread body must contain a single 'entry func' and nothing else", Codes.BadDeclHeader);
+    this.expect(TK.RBrace);
+  }
+
+  private parseThreadEntry(): void {
+    if (this.at(TK.Thread)) this.fail('threads cannot be nested', Codes.InvalidNesting);
+    const mods = this.parseMods();
+    if (!this.try_(TK.Entry)) this.fail("a thread body must contain a single 'entry func'", Codes.BadDeclHeader);
+    const hasRet = !(this.at(TK.Func) && this.peek().kind === TK.Ident);
+    if (hasRet) this.parseTypeSpec();
+    this.expect(TK.Func);
+    if (this.at(TK.Ident)) this.advance();
+    this.expect(TK.LParen); const parms = this.parseParamList(); this.expect(TK.RParen);
+    if (hasRet) this.fail('a thread entry has no return value; remove the return type', Codes.BadDeclHeader);
+    if (mods !== Modifiers.None) this.fail('access/storage modifiers have no meaning on a thread entry', Codes.BadDeclHeader);
+    if (parms > 0)
+      this.fail('a thread entry takes no parameters; pass state through fields or module data instead', Codes.BadEntrySignature);
+    this.parseBlock();
+  }
+
+  // #endregion
+
+  // #region Parameters
+
+  private parseParamList(): number {
+    if (this.at(TK.RParen)) return 0;
+    let n = 1;
+    this.parseParam();
+    while (this.try_(TK.Comma)) { this.parseParam(); n++; }
+    return n;
+  }
+
+  private parseParam(): void {
+    this.try_(TK.Ref);
+    this.parseTypeSpec();
+    this.expect(TK.Ident);
+  }
+
+  // #endregion
+
+  // #region Statements
+
+  parseBlock(): void {
+    this.expect(TK.LBrace);
+    while (!this.at(TK.RBrace) && !this.at(TK.EOF)) this.parseStmt();
+    this.expect(TK.RBrace);
+  }
+
+  private parseStmt(): void {
+    this.enterDepth();
+    try { this.parseStmtInner(); } finally { this.exitDepth(); }
+  }
+
+  private parseStmtInner(): void {
+    const s = this.cur.span.start;
+    if (this.at(TK.NativeContent)) { this.advance(); return; }
+    if (this.at(TK.LBrace)) { this.parseBlock(); return; }
+    if (this.at(TK.Let)) { this.parseLetStmt(); return; }
+    if (this.at(TK.If)) { this.parseIfStmt(); return; }
+    if (this.at(TK.While)) { this.parseWhileStmt(); return; }
+    if (this.at(TK.For)) { this.parseForStmt(); return; }
+    if (this.at(TK.Switch)) { this.parseSwitchStmt(); return; }
+    if (this.at(TK.Match)) { this.parseMatchStmt(); return; }
+    if (this.at(TK.Try)) { this.parseTryCatchStmt(); return; }
+    if (this.at(TK.Unsafe)) { this.parseUnsafeBlock(); return; }
+    if (this.at(TK.Defer)) { this.advance(); this.parseStmt(); return; }
+    if (this.at(TK.Return)) { this.advance(); if (!this.at(TK.Semi)) this.parseExpr(); this.expect(TK.Semi); return; }
+    if (this.at(TK.Break)) { this.advance(); this.expect(TK.Semi); return; }
+    if (this.at(TK.Continue)) { this.advance(); this.expect(TK.Semi); return; }
+
+    if (this.at(TK.Throw)) { this.advance(); this.expect(TK.Semi); return; }
+    if (this.at(TK.Debug)) {
+      this.advance();
+      if (!this.at(TK.StrLit)) this.fail("'debug' takes a string literal", Codes.Syntax, ['e.g. debug "message";']);
+      this.advance();
+      this.expect(TK.Semi);
+      return;
+    }
+    if (this.at(TK.Panic)) {
+      this.advance();
+      if (!this.at(TK.StrLit)) this.fail("'panic' takes a string literal", Codes.Syntax, ['e.g. panic "message";']);
+      this.advance();
+      this.expect(TK.Semi);
+      return;
+    }
+    if (this.looksLikeMissingLet())
+      this.fail("expected a statement -- missing 'let'?", Codes.MissingLet, this.at(TK.Ident) ? [`e.g. 'let ${this.cur.value} ...'`] : undefined);
+    this.parseExprOrAssign();
+  }
+
+  private parseLetStmt(): void {
+    this.expect(TK.Let);
+    if (this.looksLikeTypeAndIdent()) this.parseTypeSpec();
+    this.expect(TK.Ident);
+    if (this.try_(TK.Eq)) this.parseExpr();
+    this.expect(TK.Semi);
+  }
+
+  private skipBrackets(n: number): number {
+    let depth = 0;
+    do {
+      const t = this.peek(n);
+      if (t.kind === TK.EOF) return -1;
+      if (t.kind === TK.LBrack) depth++;
+      else if (t.kind === TK.RBrack) depth--;
+      n++;
+    } while (depth > 0);
+    return n;
+  }
+
+  private skipFuncTypeSpec(n: number): number {
+    if (this.peek(n).kind !== TK.Func) return -1;
+    n++;
+    if (this.peek(n).kind !== TK.LParen) return -1;
+    n++;
+    if (this.peek(n).kind !== TK.RParen) {
+      n = this.skipTypeSpec(n);
+      if (n < 0) return -1;
+      while (this.peek(n).kind === TK.Comma) {
+        n++;
+        n = this.skipTypeSpec(n);
+        if (n < 0) return -1;
+      }
+    }
+    if (this.peek(n).kind !== TK.RParen) return -1;
+    n++;
+    if (this.peek(n).kind !== TK.Arrow) return -1;
+    n++;
+    return this.skipTypeSpec(n);
+  }
+
+  private skipTypeSpec(n: number): number {
+    while (this.peek(n).kind === TK.LBrack && this.peek(n + 1).kind === TK.IntLit && this.peek(n + 2).kind === TK.RBrack) n += 3;
+    if (this.peek(n).kind === TK.Func) {
+      n = this.skipFuncTypeSpec(n);
+      if (n < 0) return -1;
+    } else if (this.isPrim(this.peek(n).kind)) {
+      n++;
+    } else if (this.peek(n).kind === TK.Ident) {
+      n++;
+      if (this.peek(n).kind === TK.LBrack) { n = this.skipBrackets(n); if (n < 0) return -1; }
+    } else return -1;
+    while (this.peek(n).kind === TK.Punct && this.peek(n).value === '*') n++;
+    return n;
+  }
+
+  private looksLikeMissingLet(): boolean {
+    if (!this.at(TK.Ident) && !this.at(TK.LBrack)) return false;
+    const n = this.skipTypeSpec(0);
+    return n >= 0 && this.peek(n).kind === TK.Ident;
+  }
+
+  private looksLikeTypeAndIdent(): boolean {
+    if (this.isPrim(this.cur.kind)) return true;
+    if (this.at(TK.Func)) return true;
+    if (this.at(TK.LBrack) && this.peek().kind === TK.IntLit && this.peek(2).kind === TK.RBrack) return true;
+    if (!this.at(TK.Ident)) return false;
+    return (
+      this.peek().kind === TK.Ident ||
+      this.peek().kind === TK.LBrack ||
+      (this.peek().kind === TK.Punct && this.peek().value === '*')
+    );
+  }
+
+  private parseLetNoSemi(): void {
+    this.expect(TK.Let);
+    if (this.looksLikeTypeAndIdent()) this.parseTypeSpec();
+    this.expect(TK.Ident);
+    if (this.try_(TK.Eq)) this.parseExpr();
+  }
+
+  private parseIfStmt(): void {
+    this.expect(TK.If); this.expect(TK.LParen); this.parseExpr();
+    this.noAssignHere("an 'if' condition", this.at(TK.Eq) ? "did you mean '=='?" : "assign before the 'if' instead");
+    this.expect(TK.RParen);
+    this.parseStmt();
+    if (this.try_(TK.Else)) this.parseStmt();
+  }
+
+  private parseWhileStmt(): void {
+    this.expect(TK.While); this.expect(TK.LParen); this.parseExpr();
+    this.noAssignHere("a 'while' condition", this.at(TK.Eq) ? "did you mean '=='?" : 'move the update into the loop body');
+    this.expect(TK.RParen);
+    this.parseStmt();
+  }
+
+  private parseForStmt(): void {
+    this.expect(TK.For);
+
+    if (this.at(TK.Ident) && this.peek().kind === TK.In) {
+      this.advance();
+      this.advance(); // 'in'
+      this.parseExpr();
+      this.parseBlock();
+      return;
+    }
+
+    this.expect(TK.LParen);
+    if (!this.at(TK.Semi)) {
+      if (this.at(TK.Let)) this.parseLetNoSemi();
+      else this.parseForClause();
+    }
+    this.expect(TK.Semi);
+    let hasCond = false;
+    if (!this.at(TK.Semi)) { this.parseExpr(); hasCond = true; }
+    if (hasCond) this.noAssignHere('the loop condition', this.at(TK.Eq) ? "did you mean '=='?" : 'move the update into the loop body');
+    this.expect(TK.Semi);
+    if (!this.at(TK.RParen)) {
+      if (this.at(TK.Let)) this.fail('cannot declare a variable in the for-loop step');
+      this.parseForClause();
+    }
+    this.expect(TK.RParen);
+    this.parseBlock();
+  }
+
+  private parseForClause(): void {
+    this.parseExpr();
+    if (this.isAssignTk(this.cur.kind)) {
+      this.advance();
+      this.parseExpr();
+    }
+  }
+
+  private parseTryCatchStmt(): void {
+    this.expect(TK.Try);
+    this.parseBlock();
+    this.expect(TK.Catch);
+    this.parseBlock();
+  }
+
+  private parseUnsafeBlock(): void {
+    this.expect(TK.Unsafe);
+    this.parseBlock();
+  }
+
+  private parseExprOrAssign(): void {
+    this.parseExpr();
+    if (this.isAssignTk(this.cur.kind)) {
+      this.advance();
+      this.parseExpr();
+      this.expect(TK.Semi);
+      return;
+    }
+    this.expect(TK.Semi);
+  }
+
+  // #endregion
+
+  // #region Expressions
+
+  parseExpr(): void {
+    this.parseTernary();
+  }
+
+  private parseTernary(): void {
+    this.enterDepth();
+    try { this.parseTernaryInner(); } finally { this.exitDepth(); }
+  }
+
+  private parseTernaryInner(): void {
+    this.parseOr();
+    if (!this.atP('?')) return;
+    this.advance();
+    this.parseExpr();
+    this.expect(TK.Colon);
+    this.parseTernary();
+  }
+
+  private parseOr(): void {
+    this.parseAnd();
+    while (this.at(TK.Or)) { this.advance(); this.parseAnd(); }
+  }
+  private parseAnd(): void {
+    this.parseBitOr();
+    while (this.at(TK.And)) { this.advance(); this.parseBitOr(); }
+  }
+  private parseBitOr(): void {
+    this.parseBitXor();
+    while (this.atP('|')) { this.advance(); this.parseBitXor(); }
+  }
+  private parseBitXor(): void {
+    this.parseBitAnd();
+    while (this.atP('^')) { this.advance(); this.parseBitAnd(); }
+  }
+  private parseBitAnd(): void {
+    this.parseEquality();
+    while (this.atP('&')) { this.advance(); this.parseEquality(); }
+  }
+  private parseEquality(): void {
+    this.parseRelational();
+    while (this.at(TK.EqEq) || this.at(TK.NotEq)) { this.advance(); this.parseRelational(); }
+  }
+  private parseRelational(): void {
+    this.parseShift();
+    while (this.atP('<') || this.atP('>') || this.at(TK.LtEq) || this.at(TK.GtEq)) { this.advance(); this.parseShift(); }
+  }
+  private parseShift(): void {
+    this.parseAdditive();
+    while (this.at(TK.Shl) || this.at(TK.Shr)) { this.advance(); this.parseAdditive(); }
+  }
+  private parseAdditive(): void {
+    this.parseMultiplicative();
+    while (this.atP('+') || this.atP('-')) { this.advance(); this.parseMultiplicative(); }
+  }
+  private parseMultiplicative(): void {
+    this.parseAs();
+    while (this.atP('*') || this.atP('/') || this.atP('%')) { this.advance(); this.parseAs(); }
+  }
+  private parseAs(): void {
+    this.parseUnary();
+    while (this.at(TK.As)) { this.advance(); this.parseTypeSpec(); }
+  }
+
+  private parseUnary(): void {
+    this.enterDepth();
+    try { this.parseUnaryInner(); } finally { this.exitDepth(); }
+  }
+
+  private parseUnaryInner(): void {
+    if (this.atP('!')) { this.advance(); this.parseUnary(); return; }
+    if (this.atP('~')) { this.advance(); this.parseUnary(); return; }
+    if (this.atP('-')) { this.advance(); this.parseUnary(); return; }
+    if (this.atP('&')) { this.advance(); this.parseUnary(); return; }
+    if (this.atP('*')) { this.advance(); this.parseUnary(); return; }
+    this.parsePostfix();
+  }
+
+  private parsePostfix(): void {
+    this.parsePrimary();
+    while (true) {
+      if (this.at(TK.Inc)) { this.advance(); }
+      else if (this.at(TK.Dec)) { this.advance(); }
+      else if (this.at(TK.Dot)) { this.advance(); this.expect(TK.Ident); }
+      else if (this.at(TK.LBrack)) { this.advance(); this.parseExpr(); this.expect(TK.RBrack); }
+      else if (this.at(TK.LParen)) { this.advance(); this.parseArgList(); this.expect(TK.RParen); }
+      else break;
+    }
+  }
+
+  private parseArgList(): void {
+    if (this.at(TK.RParen)) return;
+    this.parseArg();
+    while (this.try_(TK.Comma)) this.parseArg();
+  }
+
+  private parseArg(): void {
+    if (this.try_(TK.Ref)) { this.parseExpr(); return; }
+    this.parseExpr();
+  }
+
+  private parsePrimary(): void {
+    this.enterDepth();
+    try { this.parsePrimaryInner(); } finally { this.exitDepth(); }
+  }
+
+  private parsePrimaryInner(): void {
+    if (this.at(TK.IntLit)) { this.advance(); return; }
+    if (this.at(TK.FloatLit)) { this.advance(); return; }
+    if (this.at(TK.BoolLit)) { this.advance(); return; }
+    if (this.at(TK.CharLit)) { this.advance(); return; }
+    if (this.at(TK.StrLit)) { this.advance(); return; }
+    if (this.at(TK.Null)) { this.advance(); return; }
+    if (this.at(TK.InterpStrStart)) { this.parseInterpStr(); return; }
+
+    if (this.at(TK.Sizeof)) {
+      this.advance(); this.expect(TK.LParen);
+      this.parseTypeSpec();
+      this.expect(TK.RParen);
+      return;
+    }
+    if (this.at(TK.Default)) {
+      this.advance(); this.expect(TK.LParen);
+      this.parseTypeSpec();
+      this.expect(TK.RParen);
+      return;
+    }
+
+    if (this.at(TK.New)) { this.parseNewExpr(); return; }
+
+    if (this.at(TK.LBrack)) {
+      this.advance();
+      if (this.at(TK.RBrack)) { this.advance(); return; }
+      this.parseExpr();
+      while (this.try_(TK.Comma)) this.parseExpr();
+      this.expect(TK.RBrack);
+      return;
+    }
+
+    if (this.at(TK.LParen)) {
+      this.advance();
+      if (this.isPrim(this.cur.kind)) {
+        this.parseTypeSpec();
+        this.expect(TK.RParen);
+        this.parseUnary();
+        return;
+      }
+      this.parseExpr();
+      this.expect(TK.RParen);
+      return;
+    }
+
+    if (this.at(TK.Ident)) { this.advance(); return; }
+
+    this.fail(`expected an expression, found ${this.found()}`);
+  }
+
+  private parseInterpStr(): void {
+    this.advance(); // InterpStrStart
+    while (!this.at(TK.InterpStrEnd) && !this.at(TK.EOF)) {
+      if (this.at(TK.StrLit)) { this.advance(); }
+      else if (this.atP('{')) {
+        this.advance();
+        this.parseExpr();
+        if (!this.atP('}')) this.fail(`expected '}' to close the interpolated expression, found ${this.found()}`);
+        this.advance();
+      } else break;
+    }
+    this.expect(TK.InterpStrEnd);
+  }
+
+  private parseNewExpr(): void {
+    this.expect(TK.New);
+    this.parseTypeSpec();
+    if (this.at(TK.LParen)) {
+      this.advance();
+      this.parseArgList();
+      this.expect(TK.RParen);
+    }
+    if (this.at(TK.LBrace)) { this.parseCollectionInit(TK.LBrace, TK.RBrace); return; }
+    if (this.at(TK.LBrack)) { this.parseCollectionInit(TK.LBrack, TK.RBrack); return; }
+  }
+
+  private parseCollectionInit(open: TK, close: TK): void {
+    this.advance();
+    if (this.at(close)) { this.advance(); return; }
+    this.parseExpr();
+    while (this.try_(TK.Comma)) this.parseExpr();
+    this.expect(close);
+  }
+
+  // #endregion
+
+  // #region Switch and match
+
+  private parseSwitchStmt(): void {
+    this.expect(TK.Switch); this.expect(TK.LParen); this.parseExpr(); this.expect(TK.RParen);
+    this.expect(TK.LBrace);
+    let sawDefault = false;
+    while (!this.at(TK.RBrace) && !this.at(TK.EOF)) {
+      if (this.at(TK.Default)) {
+        this.advance();
+        if (sawDefault) this.fail("'switch' already has a 'default' arm; remove one", Codes.DuplicateName);
+        sawDefault = true;
+        this.parseBlock();
+        continue;
+      }
+      this.expect(TK.Case);
+      this.parseExpr();
+      while (this.try_(TK.Comma)) this.parseExpr();
+      this.parseBlock();
+    }
+    this.expect(TK.RBrace);
+  }
+
+  private parseMatchStmt(): void {
+    this.expect(TK.Match); this.expect(TK.LParen); this.parseExpr(); this.expect(TK.RParen);
+    this.expect(TK.LBrace);
+    let sawDefault = false;
+    while (!this.at(TK.RBrace) && !this.at(TK.EOF)) {
+      if (this.at(TK.Default)) {
+        this.advance();
+        if (sawDefault) this.fail("'match' already has a 'default' arm; remove one", Codes.DuplicateName);
+        sawDefault = true;
+        this.parseBlock();
+        continue;
+      }
+      this.expect(TK.Case);
+      this.expect(TK.Ident);
+      if (this.at(TK.LParen)) {
+        this.advance();
+        if (!this.at(TK.RParen)) {
+          this.expect(TK.Ident);
+          while (this.try_(TK.Comma)) this.expect(TK.Ident);
+        }
+        this.expect(TK.RParen);
+      }
+      this.parseBlock();
+    }
+    this.expect(TK.RBrace);
+  }
+
+  // #endregion
 }
