@@ -7,6 +7,8 @@
 @extern void func _env_yield();
 @extern void func _env_sleep(int ms);
 @extern void func _env_exit();
+@extern void func _env_shutdown();
+@extern void func _env_reboot();
 
 // Intrinsics for the above, so the compiler can inline them and avoid a call overhead
 @intrinsic(env_debug)
@@ -56,5 +58,19 @@ module Sys {
      */
     public void func Exit() {
         _env_exit();
+    }
+
+    /*
+     * Shutdown - Power the machine off; doesn't return on success (hosted: exits)
+     */
+    public void func Shutdown() {
+        _env_shutdown();
+    }
+
+    /*
+     * Reboot - Reboot the machine; doesn't return on success (hosted: exits)
+     */
+    public void func Reboot() {
+        _env_reboot();
     }
 }
