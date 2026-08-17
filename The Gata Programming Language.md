@@ -295,9 +295,11 @@ After type checking, `appa` walks your program from every entry point and record
 
 Anything not reached is not compiled in.
 
-You can watch this happen. Build the two-realm starter project and note the ISO size in `build/`. Now build the kernel-only version from the end of Chapter 1 and look again. It drops noticeably, because with no `process` in the program, nothing reaches the thread-spawn primitive, and the scheduler goes with it.
+You can watch this happen. Build the two-realm starter project and note the size of `build/<name>.bin`, the linked kernel. Now build the kernel-only version from the end of Chapter 1 and look again. It drops noticeably, because with no `process` in the program, nothing reaches the thread-spawn primitive, and the scheduler goes with it.
 
-Taken to the limit, a full GatOS build with every subsystem is around 200 KB; a hello-world image is around 70 KB. Both numbers are small. The point is not the absolute size but that you did not configure anything to get there.
+Look at the `.bin`, not the `.iso` sitting next to it. The ISO is mostly GRUB and its modules, around 32 MB whatever you build; the two images below differ by half a percent inside it and by 4.3x outside it. The kernel binary is the part your program produced.
+
+Measured, `Release`: a hello-world kernel realm links to 45 KB. A two-realm program using `List`, `Map`, threads and the clock links to 193 KB. Both numbers are small. The point is not the absolute size but that you did not configure anything to get there.
 
 The table above is short, and that is not an abbreviation. It is close to the whole list. Every platform capability enters your program through one of a small, fixed set of named C functions called the floor (Chapter 21), which is precisely what makes this walk possible: `appa` is not guessing at what your program does, it is checking which of a dozen or so specific symbols are reachable.
 
@@ -3028,7 +3030,6 @@ Both tables are precomputed per prime at startup, which is why the inner loop ha
 | divisions | 1.9 x 10^10 | 78,492 |
 | per-prime state | 8 bytes | 41 bytes (2.5 MB, L3-resident) |
 
-That is 2.9x fewer crossings, each of them cheaper. Measured at 3.1 cycles per crossing on your 5900X, the previous version's 790 s should land somewhere near **250 s**, and the gap between that prediction and the real number is the interesting part.
 
 ### It checks itself before it starts
 
@@ -3543,26 +3544,43 @@ realm kernel {
 
 ### What it prints
 
+Real output, GatOS on a Ryzen 9 5900X, progress lines elided:
+
 ```
 sieve-xl: wheel-30 segmented sieve, one core
 limit 1000000000000, 127157 blocks of 7864320 integers
 base primes 78495, wheel 30, presieve 7/11/13
 self-test ok: 78498 primes below 1000000
-1% 1271/127157 blocks  454906730 primes  3s elapsed  248s left
 ...
-50% 63578/127157 blocks  19310362910 primes  126s elapsed  125s left
-...
-100% 127157/127157 blocks  37607912018 primes  251s elapsed  0s left
-
 primes below 1000000000000: 37607912018
 largest prime found: 999999999989
-elapsed: 251 s
-rate: 3984063 numbers/ms
+elapsed: 321 s
+rate: 3113373 numbers/ms
 RESULT: PASS (37607912018)
 powering off in 60 seconds
 ```
 
-Those timings are a prediction, not a measurement. The crossing count is exact and the 3.1 cycles per crossing is measured from your last run; everything else is arithmetic on top of that.
+The same source built hosted against libc, pinned to one core with `taskset`, run to the end:
+
+```
+sieve-xl (hosted): wheel-30 segmented sieve, one thread
+self-test ok: 78498 primes below 1000000
+limit 1000000000000, 127157 blocks of 7864320 integers
+base primes 78495, wheel 30, presieve 7/11/13
+2% 2599/127157 blocks  900722403 primes  5s elapsed  ~239s left
+...
+50% 64018/127157 blocks  19436490825 primes  145s elapsed  ~143s left
+...
+99% 126807/127157 blocks  37508413020 primes  300s elapsed  ~0s left
+
+primes below 1000000000000: 37607912018
+largest prime found: 999999999989
+elapsed: 300 s
+rate: 3323208 numbers/ms
+RESULT: PASS (37607912018)
+```
+
+Same count, same largest prime, both times.
 
 ### Where the language earns its place
 
