@@ -8,7 +8,6 @@ export const Codes = {
   File: 'G000',
   TopologyOutsideRealm: 'G001',
   MissingEntryPoint: 'G002',
-  // TODO: add G102 C-reserved name diagnostic once appa exposes it
   DuplicateName: 'G003',
   TypeMismatch: 'G004',
   UndefinedVariable: 'G005',
@@ -108,6 +107,7 @@ export const Codes = {
   DiscardedRetain: 'G099',
   UninitialisedProcessVar: 'G100',
   ReferenceCycle: 'G101',
+  CReservedCName: 'G102',
 } as const;
 
 export type Code = typeof Codes[keyof typeof Codes];
@@ -215,6 +215,7 @@ export const CODE_SUMMARIES: Readonly<Record<string, string>> = {
   G099: 'discarded retain',
   G100: 'a process variable with no initial value, or a catch handler that returns',
   G101: 'reference cycle',
+  G102: 'an @extern name that C reserves',
 };
 
 export interface Span {
