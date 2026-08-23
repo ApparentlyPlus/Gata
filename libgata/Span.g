@@ -9,14 +9,11 @@ import Runtime;
 /*
  * A Span borrows memory it doesn't own: it never retains or releases what it points at, and
  * copying one is a plain (pointer, length) copy, the same cost sizeof(T*) + sizeof(int) always is.
- * Build one from String.AsSpan/SubSpan, List[T].AsSpan/SubSpan, or FromRaw over your own buffer.
- * A Span is only as long-lived as what it borrows from - nothing checks that for you, the same
- * deal every raw pointer in Gata already makes.
  */
 union Span[T] { View(T* ptr, int len) }
 
 /*
- * FromRaw - A span over an existing buffer; a null pointer or a non-positive len both collapse
+ * FromRaw - A span over an existing buffer. A null pointer or a non-positive len both collapse
  * to the zero-length span, so a caller never has to special-case "the buffer might not exist".
  */
 Span[T] func FromRaw[T](T* ptr, int len) {
@@ -63,17 +60,13 @@ Span[T] func Slice[T](Span[T] s, int start, int len) {
             if (len < 0) { len = 0; }
             if (start + len > n) { len = n - start; }
             if (len == 0) { return Span[T].View(null, 0); }
-            unsafe {
-                let base = ptr as char*;
-                let shifted = (base + (start as usize) * sizeof(T)) as T*;
-                return Span[T].View(shifted, len);
-            }
+            unsafe { return Span[T].View(&ptr[start], len); }
         }
     }
 }
 
 /*
- * Equal - Element-wise == over both spans; different lengths are never equal
+ * Equal - Element-wise == over both spans. Different lengths are never equal
  */
 bool func Equal[T](Span[T] a, Span[T] b) {
     let n = Length(a);
