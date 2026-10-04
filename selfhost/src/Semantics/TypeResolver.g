@@ -1836,5 +1836,1965 @@ class TypeResolver {
             "cannot cast '" + self.Describe(from) + "' to '" + self.Describe(to) + "'", hints);
     }
 
-    // TODO: resolve expressions, CoerceArgs, statements, top-level decls, and safety walks
+    /*
+     * WarnIfLooksInterpolated - Warns when a plain string contains '{name}' and 'name' is a
+     * variable actually in scope.
+     */
+    void func WarnIfLooksInterpolated(StrLitExpr sl, ResolveCtx ctx) {
+        let String raw = sl.value;
+        let int i = 0;
+        while (i < raw.Length()) {
+            if (raw.CharAt(i) != '{') { i = i + 1; continue; }
+            let int close = raw.IndexOf("}", i + 1);
+            if (close < 0) { return; }
+            let String inner = raw.Substring(i + 1, close - i - 1);
+            i = close;
+            if (inner.Length() == 0) { continue; }
+            if (!(Char.IsLetter(inner.CharAt(0)) || inner.CharAt(0) == '_')) { continue; }
+
+            let bool ident = true;
+            let int j = 1;
+            while (j < inner.Length() && ident) {
+                ident = Char.IsLetterOrDigit(inner.CharAt(j)) || inner.CharAt(j) == '_';
+                j = j + 1;
+            }
+            if (!ident) { continue; }
+            if (IsNone(ctx.locals.Lookup(inner))) { continue; }
+
+            let List[String] hints = new List[String]();
+            hints.Add("write $\"...\" to substitute the value, or escape the brace if the text is literal");
+            self.diag.Warn(Codes.MissingInterpolation(), ctx.file, sl.span,
+                "this string contains '{" + inner + "}' and '" + inner +
+                "' is a variable in scope, but the string is not interpolated", hints);
+            return;
+        }
+    }
+
+    /*
+     * ReturnsList - True when at least one statement in a list definitely returns
+     */
+    bool func ReturnsList(List[IrStmt] stmts) {
+        let int i = 0;
+        while (i < stmts.Length()) {
+            if (self.DefinitelyReturns(stmts.Get(i))) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /*
+     * DefinitelyReturns - True when a statement returns or throws on EVERY path.
+     */
+    bool func DefinitelyReturns(IrStmt s) {
+        match (s) {
+            case IrReturn(x) { return true; }
+            case IrThrow(x) { return true; }
+            case IrPanic(x) { return true; }
+            case IrBlock(b) { return self.ReturnsList(b.stmts); }
+            case IrUnsafeBlock(u) { return self.ReturnsList(u.body.stmts); }
+            case IrIf(i) {
+                match (i.otherwise) {
+                    case None { return false; }
+                    case Some(e) {
+                        return self.DefinitelyReturns(IrStmt.IrBlock(i.then)) && self.DefinitelyReturns(IrStmt.IrBlock(e));
+                    }
+                }
+            }
+            case IrWhile(w) {
+                return self.IsTrueLit(w.cond) && !self.HasLoopBreak(IrStmt.IrBlock(w.body));
+            }
+            case IrFor(f) {
+                let bool always = false;
+                match (f.cond) {
+                    case None { always = true; }
+                    case Some(c) { always = self.IsTrueLit(c); }
+                }
+                return always && !self.HasLoopBreak(IrStmt.IrBlock(f.body));
+            }
+            case IrTryCatch(t) {
+                return self.DefinitelyReturns(IrStmt.IrBlock(t.tryBlock)) && self.DefinitelyReturns(IrStmt.IrBlock(t.catchBlock));
+            }
+            case IrSwitch(sw) {
+                match (sw.otherwise) {
+                    case None { return false; }
+                    case Some(d) {
+                        let int i = 0;
+                        while (i < sw.cases.Length()) {
+                            if (!self.DefinitelyReturns(IrStmt.IrBlock(sw.cases.Get(i).body))) {
+                                return false;
+                            }
+                            i = i + 1;
+                        }
+                        return self.DefinitelyReturns(IrStmt.IrBlock(d));
+                    }
+                }
+            }
+            case IrMatch(ms) {
+                let int i = 0;
+                while (i < ms.cases.Length()) {
+                    if (!self.DefinitelyReturns(IrStmt.IrBlock(ms.cases.Get(i).body))) { return false; }
+                    i = i + 1;
+                }
+                match (ms.otherwise) {
+                    case None { return true; }
+                    case Some(d) { return self.DefinitelyReturns(IrStmt.IrBlock(d)); }
+                }
+            }
+            default { return false; }
+        }
+    }
+
+    /*
+     * IsTrueLit - True for the literal 'true', the condition that makes a loop unexitable
+     */
+    bool func IsTrueLit(IrExpr e) {
+        match (e) { case IrLitBool(b) { return b.value; } default { return false; } }
+    }
+
+    /*
+     * HasLoopBreak - True when a statement contains a 'break' that would exit the ENCLOSING loop.
+     * Does not descend into a nested loop, whose breaks target that one instead.
+     */
+    bool func HasLoopBreak(IrStmt s) {
+        match (s) {
+            case IrBreak(x) { return true; }
+            case IrBlock(b) {
+                let int i = 0;
+                while (i < b.stmts.Length()) {
+                    if (self.HasLoopBreak(b.stmts.Get(i))) { return true; }
+                    i = i + 1;
+                }
+                return false;
+            }
+            case IrUnsafeBlock(u) { return self.HasLoopBreak(IrStmt.IrBlock(u.body)); }
+            case IrDeclVar(d) {
+                match (d.init) {
+                    case Some(e) { return self.HasHandlerBreak(e); }
+                    case None { return false; }
+                }
+            }
+            case IrAssign(a) { return self.HasHandlerBreak(a.value); }
+            case IrExprStmt(e) { return self.HasHandlerBreak(e.expr); }
+            case IrIf(i) {
+                if (self.HasLoopBreak(IrStmt.IrBlock(i.then))) { return true; }
+                match (i.otherwise) {
+                    case Some(e) { return self.HasLoopBreak(IrStmt.IrBlock(e)); }
+                    case None { return false; }
+                }
+            }
+            case IrTryCatch(t) {
+                return self.HasLoopBreak(IrStmt.IrBlock(t.tryBlock)) || self.HasLoopBreak(IrStmt.IrBlock(t.catchBlock));
+            }
+            case IrSwitch(sw) {
+                let int i = 0;
+                while (i < sw.cases.Length()) {
+                    if (self.HasLoopBreak(IrStmt.IrBlock(sw.cases.Get(i).body))) { return true; }
+                    i = i + 1;
+                }
+                match (sw.otherwise) {
+                    case Some(d) { return self.HasLoopBreak(IrStmt.IrBlock(d)); }
+                    case None { return false; }
+                }
+            }
+            case IrMatch(m) {
+                let int i = 0;
+                while (i < m.cases.Length()) {
+                    if (self.HasLoopBreak(IrStmt.IrBlock(m.cases.Get(i).body))) { return true; }
+                    i = i + 1;
+                }
+                match (m.otherwise) {
+                    case Some(d) { return self.HasLoopBreak(IrStmt.IrBlock(d)); }
+                    case None { return false; }
+                }
+            }
+            default { return false; }
+        }
+    }
+
+    /*
+     * HasHandlerBreak - True when a root-position expression carries a catch handler containing a break.
+     */
+    bool func HasHandlerBreak(IrExpr e) {
+        match (e) {
+            case IrCatchCall(cc) { return self.HasLoopBreak(IrStmt.IrBlock(cc.handler)); }
+            default { return false; }
+        }
+    }
+
+    /*
+     * CheckThrowsReturn - Rejects a 'throws' return type with no valid Result_T spelling.
+     */
+    void func CheckThrowsReturn(IrType ret, bool isThrows, String display, ResolveCtx ctx, TextSpan span) {
+        if (!isThrows) { return; }
+        let bool bad = false;
+        match (ret) {
+            case IrPtrType(p) { bad = true; }
+            case IrArrayType(a) { bad = true; }
+            case IrFuncPtrType(f) { bad = true; }
+            default { }
+        }
+        if (bad) {
+            self.diag.Error(Codes.BadThrowsReturnType(), ctx.file, span,
+                "'" + display + "': a 'throws' function cannot return '" + self.Describe(ret) +
+                "'; supported 'throws' return types are void, primitives, enums, unions, String, and classes");
+        }
+    }
+
+    /*
+     * CheckMissingReturn - Reports a non-void function that doesn't return on every path
+     */
+    void func CheckMissingReturn(Optional[IrBlock] body, IrType ret, bool isThrows, TextSpan span, String display, ResolveCtx ctx) {
+        match (body) {
+            case None { return; }
+            case Some(b) {
+                if (isThrows) { return; }
+                if (Types.IsVoid(ret)) { return; }
+                match (ret) { case IrResultType(r) { return; } default { } }
+                if (self.ReturnsList(b.stmts)) { return; }
+
+                let List[String] hints = new List[String]();
+                if (self.HasNativeStmt(b.stmts)) {
+                    hints.Add("a 'native { }' block is raw C, so a 'return' inside one is not " + "visible to this check");
+                    hints.Add("either make the whole body native - put 'native' after the signature " +
+                              "instead of inside the braces - or have the native block store its " + "result in a local and return that local");
+                }
+                self.diag.Error(Codes.MissingReturn(), ctx.file, span,
+                    "'" + display + "' must return '" + self.Describe(ret) + "' on every path", hints);
+            }
+        }
+    }
+
+    /*
+     * HasNativeStmt - True when a native block appears anywhere in a statement list. Walked with
+     * IrWalk so a newly added statement kind cannot quietly hide one.
+     */
+    bool func HasNativeStmt(List[IrStmt] stmts) {
+        let FoundFlag f = new FoundFlag();
+        let IrWalk[FoundFlag] w = new IrWalk[FoundFlag](f, FindNativeStmt, null);
+        let int i = 0;
+        while (i < stmts.Length()) { w.WalkStmt(stmts.Get(i)); i = i + 1; }
+        return f.found;
+    }
+
+    /*
+     * CheckBodyQuality - The warnings that are about a body as a whole instead of any one
+     * statement: a redundant trailing return, an unread local, an unread parameter, and a read
+     * before assignment.
+     */
+    void func CheckBodyQuality(IrBlock body, IrType ret, TextSpan span, ResolveCtx ctx, List[Param] pars, TextSpan parSpan) {
+        if (Types.IsVoid(ret) && body.stmts.Length() > 0) {
+            match (body.stmts.Get(body.stmts.Length() - 1)) {
+                case IrReturn(r) {
+                    if (IsNone(r.value)) {
+                        self.diag.Warn(Codes.RedundantReturn(), ctx.file, span, "redundant trailing 'return;'");
+                    }
+                }
+                default { }
+            }
+        }
+
+        let BodyQuality q = new BodyQuality();
+        let IrWalk[BodyQuality] w = new IrWalk[BodyQuality](q, BodyQualityStmt, BodyQualityExpr);
+        w.WalkStmt(IrStmt.IrBlock(body));
+
+        if (q.native) { return; }
+        self.CheckDefiniteAssignment(body, ctx);
+
+        let StringSet seen = new StringSet();
+        let int i = 0;
+        while (i < q.declNames.Length()) {
+            let String name = q.declNames.Get(i);
+            if (seen.AddNew(name) && !DeliberatelyUnused(name) && !q.used.Has(name)) {
+                self.diag.Warn(Codes.UnusedVariable(), ctx.file, q.declSpans.Get(i), "unused variable '" + name + "'");
+            }
+            i = i + 1;
+        }
+
+        let int j = 0;
+        while (j < pars.Length()) {
+            let Param p = pars.Get(j);
+            j = j + 1;
+            if (DeliberatelyUnused(p.name)) { continue; }
+            if (q.used.Has(p.name) || seen.Has(p.name)) { continue; }
+            let List[String] hints = new List[String]();
+            hints.Add("remove it, or prefix the name with '_' if it is deliberately ignored");
+            self.diag.Warn(Codes.UnusedParameter(), ctx.file,
+                TS.IsNone(p.span) ? parSpan : p.span, "unused parameter '" + p.name + "'", hints);
+        }
+    }
+
+    /*
+     * CheckMemberAccess - Reports a private member reached from outside its declaring class
+     */
+    void func CheckMemberAccess(String owner, String member, ResolveCtx ctx, TextSpan span) {
+        if (self.sym.IsPrivateMember(owner, member) && ctx.curClass != owner) {
+            let String shown = self.mangler.DisplayName(owner);
+            self.diag.Error(Codes.PrivateMember(), ctx.file, span,
+                "'" + shown + "." + member + "' is private and cannot be accessed from outside '" + shown + "'");
+        }
+    }
+
+    /*
+     * CheckOperatorAccess - The same, for an operator overload
+     */
+    void func CheckOperatorAccess(String owner, String op, ResolveCtx ctx, TextSpan span) {
+        if (self.sym.IsPrivateMember(owner, "operator " + op) && ctx.curClass != owner) {
+            let String shown = self.mangler.DisplayName(owner);
+            self.diag.Error(Codes.PrivateMember(), ctx.file, span,
+                "operator '" + op + "' on '" + shown + "' is private and cannot be used from outside '" + shown + "'");
+        }
+    }
+
+    /*
+     * CheckThrowsHandled - A call that can fail must be somewhere the failure goes: inside a try,
+     * inside another throws function, or under its own inline catch
+     */
+    void func CheckThrowsHandled(ResolveCtx ctx, TextSpan span) {
+        if (!ctx.inTry && !ctx.inThrowsFunc && !ctx.catchWrapped) {
+            let List[String] hints = new List[String]();
+            hints.Add("or handle it in place: 'let T x = f() catch { assign <fallback>; };'");
+            self.diag.Error(Codes.ThrowsOutsideTry(), ctx.file, span,
+                "throwing call must be inside a 'try' block or a 'throws' function", hints);
+        }
+    }
+
+    /*
+     * AssignsOrExitsList - True when at least one statement in a list ends the handler
+     */
+    bool func AssignsOrExitsList(List[IrStmt] stmts) {
+        let int i = 0;
+        while (i < stmts.Length()) {
+            if (self.AssignsOrExits(stmts.Get(i))) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /*
+     * AssignsOrExits - True when a statement definitely ends its enclosing catch handler, either
+     * by supplying a value with 'assign' or by transferring control out of it entirely
+     */
+    bool func AssignsOrExits(IrStmt s) {
+        match (s) {
+            case IrAssignValue(x) { return true; }
+            case IrBreak(x) { return true; }
+            case IrContinue(x) { return true; }
+            case IrBlock(b) { return self.AssignsOrExitsList(b.stmts); }
+            case IrUnsafeBlock(u) { return self.AssignsOrExitsList(u.body.stmts); }
+            case IrIf(i) {
+                match (i.otherwise) {
+                    case None { return false; }
+                    case Some(e) {
+                        return self.AssignsOrExits(IrStmt.IrBlock(i.then)) && self.AssignsOrExits(IrStmt.IrBlock(e));
+                    }
+                }
+            }
+            case IrTryCatch(t) {
+                return self.AssignsOrExits(IrStmt.IrBlock(t.tryBlock)) && self.AssignsOrExits(IrStmt.IrBlock(t.catchBlock));
+            }
+            case IrSwitch(sw) {
+                match (sw.otherwise) {
+                    case None { return false; }
+                    case Some(d) {
+                        let int i = 0;
+                        while (i < sw.cases.Length()) {
+                            if (!self.AssignsOrExits(IrStmt.IrBlock(sw.cases.Get(i).body))) { return false; }
+                            i = i + 1;
+                        }
+                        return self.AssignsOrExits(IrStmt.IrBlock(d));
+                    }
+                }
+            }
+            case IrMatch(ms) {
+                let int i = 0;
+                while (i < ms.cases.Length()) {
+                    if (!self.AssignsOrExits(IrStmt.IrBlock(ms.cases.Get(i).body))) { return false; }
+                    i = i + 1;
+                }
+                match (ms.otherwise) {
+                    case None { return true; }
+                    case Some(d) { return self.AssignsOrExits(IrStmt.IrBlock(d)); }
+                }
+            }
+            default { return self.DefinitelyReturns(s); }
+        }
+    }
+
+    /*
+     * ContainsAssignValue - True when an 'assign' appears anywhere inside a statement. We use this to
+     * reject one in a handler that has no declaration to assign to.
+     */
+    bool func ContainsAssignValue(IrStmt s) {
+        let ContainsFlag c = new ContainsFlag();
+        let IrWalk[ContainsFlag] w = new IrWalk[ContainsFlag](c, FindAssignValue, null);
+        w.WalkStmt(s);
+        return c.found;
+    }
+
+    /*
+     * CheckThrowsPlacement - The whole-body backstop for throws placement.
+     */
+    void func CheckThrowsPlacement(IrBlock body, ResolveCtx ctx) {
+        let ThrowsPlacement st = new ThrowsPlacement(self, ctx.file);
+        st.Check(body);
+    }
+
+    /*
+     * CatchNotAtRoot - Spelled once because two sites report it
+     */
+    public String func CatchNotAtRoot() {
+        return "a 'catch' handler must cover a whole declaration or assignment, not a call nested " +
+               "inside a larger expression";
+    }
+
+    /*
+     * CatchNotAtRootHints - The hints that go with it
+     */
+    public List[String] func CatchNotAtRootHints() {
+        let List[String] h = new List[String]();
+        h.Add("a handler supplies the value for one target, so it can only sit at one: " +
+              "'let T x = f() catch { ... };' or 'x = f() catch { ... };'");
+        h.Add("bind the call to its own local first, then use that local here");
+        return h;
+    }
+
+    /*
+     * ForbidNestedThrows - Reports a throwing call nested inside a larger expression.
+     */
+    void func ForbidNestedThrows(IrExpr e, ResolveCtx ctx, bool allowRoot) {
+        if (!allowRoot) {
+            match (e) {
+                case IrThrowsCall(tc) {
+                    self.diag.Error(Codes.ThrowsOutsideTry(), ctx.file, Exprs2.SpanOf(e),
+                        "throwing call cannot appear inside a larger expression");
+                }
+                case IrThrowsInstanceCall(ti) {
+                    self.diag.Error(Codes.ThrowsOutsideTry(), ctx.file, Exprs2.SpanOf(e),
+                        "throwing call cannot appear inside a larger expression");
+                }
+                default { }
+            }
+        }
+
+        match (e) {
+            case IrCatchCall(cc) {
+                if (!allowRoot) {
+                    self.ReportPlacementOnce(Exprs2.SpanOf(e), self.CatchNotAtRoot(), self.CatchNotAtRootHints(), ctx);
+                } else {
+                    self.ForbidNestedThrows(cc.call, ctx, true);
+                }
+                return;
+            }
+            default { }
+        }
+
+        let List[IrExpr] kids = ChildExprs(e);
+        let int i = 0;
+        while (i < kids.Length()) { self.ForbidNestedThrows(kids.Get(i), ctx, false); i = i + 1; }
+    }
+
+    /*
+     * ForbidNestedThrowsOpt - ForbidNestedThrows over a value that may be absent
+     */
+    void func ForbidNestedThrowsOpt(Optional[IrExpr] e, ResolveCtx ctx, bool allowRoot) {
+        match (e) { case Some(x) { self.ForbidNestedThrows(x, ctx, allowRoot); } case None { } }
+    }
+
+    /*
+     * CheckRootThrowsValue - Checks a value in a position that MAY hold a throwing call: a
+     * declaration initializer, or an assignment right-hand side.
+     */
+    IrExpr func CheckRootThrowsValue(IrExpr value, IrType targetType, String what, ResolveCtx ctx, TextSpan span) {
+        self.ForbidNestedThrows(value, ctx, true);
+
+        match (value) {
+            case IrCatchCall(cc) {
+                if (!self.AssignsOrExits(IrStmt.IrBlock(cc.handler))) {
+                    let List[String] hints = new List[String]();
+                    hints.Add("end every path with 'assign <value>;'");
+                    hints.Add("or leave the handler through 'return', 'throw', 'break', or 'continue'");
+                    self.diag.Error(Codes.CatchHandlerNoAssign(), ctx.file, cc.handler.span,
+                        "this 'catch' handler can finish without supplying a value for " + what, hints);
+                }
+            }
+            default { }
+        }
+
+        match (Exprs2.TypeOf(value)) {
+            case IrResultType(rt) {
+                let IrExpr probe = IrExpr.IrVar(new IrVar("_v", rt.inner, false));
+                if (!self.Assignable(probe, targetType)) {
+                    self.diag.Error(Codes.TypeMismatch(), ctx.file, span,
+                        "this throwing call produces '" + self.Describe(rt.inner) +
+                        "', which cannot be assigned to " + what + " of type '" +
+                        self.Describe(targetType) + "'");
+                }
+                return value;
+            }
+            default { }
+        }
+
+        let IrExpr coerced = self.Coerce(value, targetType, ctx);
+        self.CheckAssign(coerced, targetType, what, ctx, Codes.TypeMismatch());
+        return coerced;
+    }
+
+    /*
+     * ReportPlacementOnce - Reports a misplaced throwing call unless something already complained
+     * about the same span, so a form-specific message and the general one never both fire
+     */
+    void func ReportPlacementOnce(TextSpan span, String message, List[String] hints, ResolveCtx ctx) {
+        if (self.AlreadyReportedThrowsAt(span)) { return; }
+        self.diag.Error(Codes.ThrowsOutsideTry(), ctx.file, span, message, hints);
+    }
+
+    /*
+     * AlreadyReportedThrowsAt - True when a throws-placement diagnostic already sits at this span
+     */
+    public bool func AlreadyReportedThrowsAt(TextSpan span) {
+        let List[Diagnostic] all = self.diag.All();
+        let int i = 0;
+        while (i < all.Length()) {
+            let Diagnostic d = all.Get(i);
+            if (Diags.Code(d) == Codes.ThrowsOutsideTry() &&
+                SameSpan(Locs.Span(Diags.Loc(d)), span)) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /*
+     * ForbidThrowsInAssignForm - Rejects a throwing call in an assignment form with nowhere to put the result.
+     */
+    void func ForbidThrowsInAssignForm(IrExpr value, String form, ResolveCtx ctx) {
+        let bool throwing = false;
+        match (value) {
+            case IrCatchCall(x) { throwing = true; }
+            case IrThrowsCall(x) { throwing = true; }
+            case IrThrowsInstanceCall(x) { throwing = true; }
+            default { }
+        }
+        if (!throwing) { return; }
+        let List[String] hints = new List[String]();
+        hints.Add("bind it first: 'let T tmp = f() catch { assign <fallback>; };', then use 'tmp' here");
+        self.diag.Error(Codes.ThrowsOutsideTry(), ctx.file, Exprs2.SpanOf(value),
+            "a throwing call cannot be the value of " + form, hints);
+    }
+
+    /*
+     * IsPure - True when an expression is side-effect free, so it may be re-emitted or dropped
+     */
+    bool func IsPure(IrExpr e) {
+        match (e) {
+            case IrLitInt(x) { return true; }
+            case IrLitChar(x) { return true; }
+            case IrLitFloat(x) { return true; }
+            case IrLitBool(x) { return true; }
+            case IrLitString(x) { return true; }
+            case IrLitNull(x) { return true; }
+            case IrEnumConst(x) { return true; }
+            case IrVar(x) { return true; }
+            case IrSelfExpr(x) { return true; }
+            case IrFuncRef(x) { return true; }
+            case IrSizeof(x) { return true; }
+            case IrDefault(x) { return true; }
+            case IrFieldLoad(fl) { return self.IsPure(fl.obj); }
+            case IrIndex(ix) { return self.IsPure(ix.obj) && self.IsPure(ix.idx); }
+            case IrUnionField(uf) { return self.IsPure(uf.target); }
+            case IrUnaryOp(u) { return self.IsPure(u.operand); }
+            case IrBinOp(b) { return self.IsPure(b.left) && self.IsPure(b.right); }
+            case IrCast(c) { return self.IsPure(c.value); }
+            case IrAddrOf(a) { return self.IsPure(a.target); }
+            case IrDeref(d) { return self.IsPure(d.ptr); }
+            case IrStaticCall(sc) {
+                if (!self.IsUnionEqCall(sc)) { return false; }
+                let int i = 0;
+                while (i < sc.args.Length()) {
+                    if (!self.IsPure(sc.args.Get(i))) { return false; }
+                    i = i + 1;
+                }
+                return true;
+            }
+            default { return false; }
+        }
+    }
+
+    /*
+     * WarnIfNoEffect - Warns when an expression is computed as a statement and its value dropped.
+     */
+    void func WarnIfNoEffect(Expr src, IrExpr e, ResolveCtx ctx) {
+        match (src) {
+            case CallExpr(x) { return; }
+            case NewExpr(x) { return; }
+            default { }
+        }
+        if (!self.IsPure(e)) { return; }
+
+        let bool isComparison = false;
+        match (e) {
+            case IrBinOp(b) { isComparison = b.op == BinOp.Eq || b.op == BinOp.Ne; }
+            case IrStaticCall(sc) { isComparison = self.IsUnionEqCall(sc); }
+            case IrUnaryOp(u) {
+                if (u.op == UnOp.Not) {
+                    match (u.operand) {
+                        case IrStaticCall(sc2) { isComparison = self.IsUnionEqCall(sc2); }
+                        default { }
+                    }
+                }
+            }
+            default { }
+        }
+
+        let List[String] hints = new List[String]();
+        hints.Add(isComparison ? "'==' compares two values; use '=' to assign" : "remove it, or use its result");
+        self.diag.Warn(Codes.NoEffect(), ctx.file, Exprs2.SpanOf(e),
+            "this expression is computed as a statement but its value is never used", hints);
+    }
+
+    /*
+     * RejectDiscardedRetain - Rejects a call to the retain intrinsic whose result is thrown away.
+     */
+    void func RejectDiscardedRetain(Expr src, ResolveCtx ctx) {
+        match (src) {
+            case CallExpr(ce) {
+                match (ce.callee) {
+                    case IdentExpr(id) {
+                        let Optional[Symbol] fsym = self.LookupFreeFuncVisible(id.name);
+                        if (!self.FuncInScope(fsym)) { return; }
+                        match (fsym) {
+                            case None { return; }
+                            case Some(f) {
+                                match (self.sym.IntrinsicOrNull(Roles.Retain())) {
+                                    case None { return; }
+                                    case Some(rn) { if (f.cName != rn) { return; } }
+                                }
+                            }
+                        }
+                        let List[String] hints = new List[String]();
+                        hints.Add("as a statement it does nothing: the count is added to a temporary " +
+                                  "that this scope releases again");
+                        hints.Add("store it where something owns it: 'self.data[i] = " + id.name + "(v);'");
+                        hints.Add("or hand it on: 'unsafe { return " + id.name + "(self.data[i]); }'");
+                        hints.Add("keeping an object alive in storage reference counting cannot see - " +
+                                  "a raw slot in a native block - means counting it in the native body " +
+                                  "that stores the pointer");
+                        self.diag.Error(Codes.DiscardedRetain(), ctx.file, Exprs.Span(src),
+                            "'" + id.name + "' returns the reference it counted, and this call discards it",
+                            hints);
+                    }
+                    default { }
+                }
+            }
+            default { }
+        }
+    }
+
+    /*
+     * CheckDefiniteAssignment - Reports a local read before anything can have been stored into it
+     */
+    void func CheckDefiniteAssignment(IrBlock body, ResolveCtx ctx) {
+        let DefiniteAssignment pass = new DefiniteAssignment();
+        pass.Run(body);
+        let int i = 0;
+        while (i < pass.foundNames.Length()) {
+            let String name = pass.foundNames.Get(i);
+            let List[String] hints = new List[String]();
+            hints.Add("a 'let' with no initialiser leaves the variable holding whatever was already there");
+            hints.Add("give it a value at the declaration - 'let T " + name + " = ...;' - or assign " +
+                      "it on every path that reaches this read");
+            self.diag.Error(Codes.UseBeforeAssignment(), ctx.file, pass.foundSpans.Get(i),
+                "'" + name + "' is read before it is assigned", hints);
+            i = i + 1;
+        }
+    }
+
+    /*
+     * HoistIfImpure - An expression unchanged when it is pure, or bound to a fresh temporary and
+     * replaced by a reference to it. Used where lowering has to evaluate something twice.
+     */
+    IrExpr func HoistIfImpure(IrExpr e, String prefix, List[IrStmt] stmts) {
+        if (self.IsPure(e)) { return e; }
+        let String name = self.Tmp(prefix);
+        let IrType ty = Exprs2.TypeOf(e);
+        stmts.Add(IrStmt.IrDeclVar(new IrDeclVar(name, ty, Optional.Some(e))));
+        return IrExpr.IrVar(new IrVar(name, ty, false));
+    }
+
+    /*
+     * Seq - A statement list collapsed to one statement, avoiding a nested block when lowering
+     * produced only a single statement
+     */
+    IrStmt func Seq(List[IrStmt] stmts, TextSpan span) {
+        if (stmts.Length() == 1) { return stmts.Get(0); }
+        let IrBlock b = new IrBlock(stmts);
+        b.span = span;
+        return IrStmt.IrBlock(b);
+    }
+
+    /*
+     * UnifyTernary - The common type of two ternary arms, or None when they can't be unified.
+     */
+    Optional[IrType] func UnifyTernary(IrExpr a, IrExpr b) {
+        let bool aNull = false;
+        let bool bNull = false;
+        match (a) { case IrLitNull(x) { aNull = true; } default { } }
+        match (b) { case IrLitNull(x) { bNull = true; } default { } }
+
+        if (aNull && bNull) { return Optional[IrType].None(); }
+        if (aNull) { return self.NullPartner(Exprs2.TypeOf(b)); }
+        if (bNull) { return self.NullPartner(Exprs2.TypeOf(a)); }
+
+        let IrType ta = Exprs2.TypeOf(a);
+        let IrType tb = Exprs2.TypeOf(b);
+        if (Types.Same(ta, tb)) { return Optional.Some(ta); }
+        if (self.IsNum(ta) && self.IsNum(tb)) {
+            return Optional.Some(self.NumRank(ta) >= self.NumRank(tb) ? ta : tb);
+        }
+        if (Types.IsString(ta) && Types.IsString(tb)) { return Optional.Some(self.t.Str()); }
+
+        match (ta) {
+            case IrPtrType(ap) {
+                match (tb) {
+                    case IrPtrType(bp) {
+                        if (Types.Same(ap.inner, bp.inner)) { return Optional.Some(ta); }
+                        if (Types.IsVoid(ap.inner)) { return Optional.Some(ta); }
+                        if (Types.IsVoid(bp.inner)) { return Optional.Some(tb); }
+                        return Optional[IrType].None();
+                    }
+                    default { return Optional[IrType].None(); }
+                }
+            }
+            default { return Optional[IrType].None(); }
+        }
+    }
+
+    /*
+     * NullPartner - The type a 'null' arm takes from the other arm, when that arm can hold null
+     */
+    Optional[IrType] func NullPartner(IrType other) {
+        match (other) {
+            case IrClassRef(c) { return Optional.Some(other); }
+            case IrPtrType(p) { return Optional.Some(other); }
+            default { return Optional[IrType].None(); }
+        }
+    }
+
+    /*
+     * CoerceTo - Adapts an expression to a unified type: retypes a null literal, widens a narrower
+     * numeric with an explicit cast so the arithmetic happens in the type Gata says
+     */
+    IrExpr func CoerceTo(IrExpr e, IrType ty) {
+        match (e) {
+            case IrLitNull(n) {
+                let IrLitNull ln = new IrLitNull(ty);
+                ln.span = Exprs2.SpanOf(e);
+                return IrExpr.IrLitNull(ln);
+            }
+            default { }
+        }
+        if (Types.Same(Exprs2.TypeOf(e), ty)) { return e; }
+        if (self.IsNum(Exprs2.TypeOf(e)) && self.IsNum(ty)) {
+            let IrCast c = new IrCast(ty, e);
+            c.span = Exprs2.SpanOf(e);
+            return IrExpr.IrCast(c);
+        }
+        return e;
+    }
+
+    /*
+     * Coerce - Adapts a value to the type it is being stored in.
+     */
+    IrExpr func Coerce(IrExpr e, IrType expected, ResolveCtx ctx) {
+        match (expected) {
+            case IrArrayType(at) {
+                match (e) {
+                    case IrArrayLit(lit) {
+                        if (lit.elems.Length() != at.size) { return e; }
+                        let List[IrExpr] coerced = new List[IrExpr]();
+                        let int i = 0;
+                        while (i < lit.elems.Length()) {
+                            coerced.Add(self.Coerce(lit.elems.Get(i), at.elem, ctx));
+                            i = i + 1;
+                        }
+                        let IrArrayLit out = new IrArrayLit(self.Arr(at.elem, at.size), coerced);
+                        out.span = Exprs2.SpanOf(e);
+                        return IrExpr.IrArrayLit(out);
+                    }
+                    default { return e; }
+                }
+            }
+            default { return e; }
+        }
+    }
+
+    /*
+     * InType - An expression evaluated in a given type.
+     */
+    IrExpr func InType(IrExpr e, IrType ty) {
+        if (Types.Same(Exprs2.TypeOf(e), ty)) { return e; }
+        let IrCast c = new IrCast(ty, e);
+        c.span = Exprs2.SpanOf(e);
+        return IrExpr.IrCast(c);
+    }
+
+    /*
+     * Intrinsic - The C name bound to a role, or a diagnostic naming the role nothing bound.
+     */
+    String func Intrinsic(String role, ResolveCtx ctx, TextSpan span) {
+        match (self.sym.IntrinsicOrNull(role)) {
+            case Some(n) { return n; }
+            case None {
+                let List[String] hints = new List[String]();
+                hints.Add("the binding lives in libgata; import the module that provides it, or " +
+                          "update libgata if this compiler is newer than it");
+                self.diag.Error(Codes.MissingIntrinsic(), ctx.file, span,
+                    "nothing in the build binds @intrinsic(" + role + "), which this expression needs",
+                    hints);
+                return "appa_MISSING_" + role;
+            }
+        }
+    }
+
+    /*
+     * StaticCallAt - A static call carrying a span, the shape stringification builds repeatedly
+     */
+    IrExpr func StaticCallAt(String cName, IrType ty, List[IrExpr] args, TextSpan span) {
+        let IrStaticCall sc = new IrStaticCall(cName, ty, args);
+        sc.span = span;
+        return IrExpr.IrStaticCall(sc);
+    }
+
+    /*
+     * OneArg - A single-element argument list
+     */
+    List[IrExpr] func OneArg(IrExpr e) {
+        let List[IrExpr] a = new List[IrExpr]();
+        a.Add(e);
+        return a;
+    }
+
+    /*
+     * EnsureString - An expression converted to String, by the order section 15.4 of the spec
+     * gives: float, char, bool, unsigned, other numeric, then a class's own ToString.
+     */
+    IrExpr func EnsureString(IrExpr e, ResolveCtx ctx) {
+        let IrType ty = Exprs2.TypeOf(e);
+        let TextSpan span = Exprs2.SpanOf(e);
+        if (Types.IsString(ty)) { return e; }
+
+        if (Types.IsFloat(ty)) {
+            return self.StaticCallAt(self.Intrinsic(Roles.StringifyFloat(), ctx, span), self.t.Str(), self.OneArg(e), span);
+        }
+        if (Types.IsChar(ty)) {
+            return self.StaticCallAt(self.Intrinsic(Roles.StringifyChar(), ctx, span), self.t.Str(), self.OneArg(e), span);
+        }
+
+        let bool isBool = false;
+        match (ty) { case IrPrimType(p) { isBool = p.cName == "bool"; } default { } }
+        if (isBool) {
+            let String strCls = self.StringClass();
+            match (self.FindAsOperator(strCls, ty)) {
+                case Some(boolAs) {
+                    return self.StaticCallAt(boolAs.cName, self.t.Str(), self.OneArg(e), span);
+                }
+                case None { }
+            }
+        }
+
+        if (Types.IsUnsigned(ty)) {
+            return self.StaticCallAt(self.Intrinsic(Roles.StringifyUint(), ctx, span), self.t.Str(), self.OneArg(e), span);
+        }
+        if (Types.IsNumeric(ty)) {
+            let bool wide = false;
+            match (ty) { case IrPrimType(p) { wide = PrimTypes.IntBits(p.cName) > 32; } default { } }
+            let String role = wide ? Roles.StringifyLong() : Roles.StringifyInt();
+            return self.StaticCallAt(self.Intrinsic(role, ctx, span), self.t.Str(), self.OneArg(e), span);
+        }
+
+        let String cls = self.ClassNameOf(ty);
+        if (cls.Length() > 0) {
+            match (self.sym.LookupMethod(cls, "ToString")) {
+                case Some(ts) {
+                    let IrInstanceCall ic = new IrInstanceCall(e, ts.cName, self.t.Str(), new List[IrExpr]());
+                    ic.span = span;
+                    return IrExpr.IrInstanceCall(ic);
+                }
+                case None { }
+            }
+        }
+
+        if (Types.IsError(ty)) { return self.EmptyString(span); }
+        self.diag.Error(Codes.TypeMismatch(), ctx.file, span,
+            cls.Length() > 0 ? "'" + self.mangler.DisplayName(cls) +
+                "' has no 'String func ToString()' to convert it to a String"
+                : "'" + self.Describe(ty) + "' cannot be converted to a String");
+        return self.EmptyString(span);
+    }
+
+    /*
+     * EmptyString - The empty string literal, used where a conversion already failed
+     */
+    IrExpr func EmptyString(TextSpan span) {
+        let IrLitString ls = new IrLitString("\"\"", self.t.Str());
+        ls.span = span;
+        return IrExpr.IrLitString(ls);
+    }
+
+    /*
+     * StringClass - The declaration bound to the String builtin slot, or the name itself when nothing bound it
+     */
+    String func StringClass() {
+        match (self.sym.builtins.Find(BuiltinTypes.Str())) {
+            case Some(c) { return c; }
+            case None { return BuiltinTypes.Str(); }
+        }
+    }
+
+    /*
+     * ClassNameOf - The class a type names, following one level of pointer indirection. "" when the type names no class.
+     */
+    String func ClassNameOf(IrType ty) {
+        match (ty) {
+            case IrClassRef(cr) { return cr.className; }
+            case IrPtrType(pt) { return self.ClassNameOf(pt.inner); }
+            default { return ""; }
+        }
+    }
+
+    /*
+     * DirectClassNameOf - The class a type names, WITHOUT following a pointer.
+     */
+    String func DirectClassNameOf(IrType ty) {
+        match (ty) { case IrClassRef(cr) { return cr.className; } default { return ""; } }
+    }
+
+    /*
+     * IsManagedRef - True for values that participate in reference counting: a class reference, or
+     * a union with a managed payload.
+     */
+    public bool func IsManagedRef(IrType ty) {
+        match (ty) {
+            case IrClassRef(cr) {
+                return self.sym.IsClass(cr.className) && !self.sym.modules.Has(cr.className);
+            }
+            case IrUnionType(ut) { return self.IsManagedUnion(ut.name, new StringSet()); }
+            default { return false; }
+        }
+    }
+
+    /*
+     * IsManagedUnion - True when a union stores a managed value in any variant, directly or nested.
+     */
+    bool func IsManagedUnion(String name, StringSet visiting) {
+        match (self.managedUnionCache.Find(name)) {
+            case Some(cached) { return cached; }
+            case None { }
+        }
+        if (!visiting.AddNew(name)) { self.cycleCut = true; return false; }
+
+        let bool outerCut = self.cycleCut;
+        self.cycleCut = false;
+        let bool managed = false;
+
+        match (self.sym.UnionDef(name)) {
+            case Some(variants) {
+                let int i = 0;
+                while (i < variants.Length() && !managed) {
+                    let List[Param] payload = variants.Get(i).variantFields;
+                    let int j = 0;
+                    while (j < payload.Length() && !managed) {
+                        match (payload.Get(j).type) {
+                            case NamedSpec(ns) {
+                                let String fieldName = ns.Mangled();
+                                if (self.sym.IsUnion(fieldName)) {
+                                    if (self.IsManagedUnion(fieldName, visiting)) { managed = true; }
+                                } else if (self.sym.IsClass(fieldName) &&
+                                           !self.sym.modules.Has(fieldName)) {
+                                    managed = true;
+                                }
+                            }
+                            default { }
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+            }
+            case None { }
+        }
+
+        visiting.Remove(name);
+        if (!self.cycleCut) { self.managedUnionCache.Put(name, managed); }
+        self.cycleCut = self.cycleCut || outerCut;
+        return managed;
+    }
+
+    /*
+     * WarnManagedFixedArray - A fixed array is raw storage with no destructor, so whatever it still holds when it dies is leaked.
+     */
+    void func WarnManagedFixedArray(IrType ty, String what, ResolveCtx ctx, TextSpan span) {
+        match (ty) {
+            case IrArrayType(at) {
+                if (!self.IsManagedRef(at.elem)) { return; }
+                let String el = self.Describe(at.elem);
+                let List[String] hints = new List[String]();
+                hints.Add("a fixed array is raw storage with no destructor, so whatever it still " +
+                          "holds when it goes out of scope is leaked; stores into it are counted " +
+                          "correctly, so nothing dangles");
+                hints.Add("use 'List[" + el + "]' for owned elements, or clear the slots by hand " + "before it dies");
+                self.diag.Warn(Codes.ManagedFixedArray(), ctx.file, span,
+                    what + " is a fixed array of '" + el + "', whose elements are never released",
+                    hints);
+            }
+            default { }
+        }
+    }
+
+    /*
+     * Relational - The four operators that, unlike '==' and '!=', never derive from one another
+     */
+    List[String] func Relational() {
+        let List[String] r = new List[String]();
+        r.Add("<");
+        r.Add(">");
+        r.Add("<=");
+        r.Add(">=");
+        return r;
+    }
+
+    /*
+     * WarnPartialRelationalSet - Warns when a class overloads some relational operators but not their mirrors.
+     */
+    void func WarnPartialRelationalSet(ClassDecl cd, ResolveCtx ctx) {
+        let StringSet declared = new StringSet();
+        let List[String] rel = self.Relational();
+        let int i = 0;
+        while (i < cd.members.Length()) {
+            match (cd.members.Get(i)) {
+                case OperatorDecl(od) {
+                    if (od.params.Length() == 1 && rel.Contains(od.op)) { declared.AddNew(od.op); }
+                }
+                default { }
+            }
+            i = i + 1;
+        }
+        if (declared.ToList().Length() == 0) { return; }
+
+        let List[String] missing = new List[String]();
+        if (declared.Has("<") != declared.Has(">")) { missing.Add(declared.Has("<") ? ">" : "<"); }
+        if (declared.Has("<=") != declared.Has(">=")) { missing.Add(declared.Has("<=") ? ">=" : "<="); }
+        if (missing.Length() == 0) { return; }
+
+        let List[String] have = declared.ToList();
+        Algorithms.SortBy(have, StrLess);
+        let List[String] haveQ = new List[String]();
+        let int h = 0;
+        while (h < have.Length()) { haveQ.Add("'" + have.Get(h) + "'"); h = h + 1; }
+        let List[String] missQ = new List[String]();
+        let int m = 0;
+        while (m < missing.Length()) { missQ.Add("'" + missing.Get(m) + "'"); m = m + 1; }
+
+        let String shown = self.mangler.DisplayName(cd.name);
+        let List[String] hints = new List[String]();
+        hints.Add("relational operators do not derive from one another the way '!=' derives from " +
+                  "'==', so '" + missing.Get(0) + "' on two '" + shown + "' values is a type error at every call site");
+        hints.Add("declare the mirror, e.g. 'public operator bool func " + missing.Get(0) + "(" + shown + " other) { ... }'");
+        self.diag.Warn(Codes.PartialOperatorSet(), ctx.file, cd.span,
+            "'" + shown + "' overloads " + String.Join(haveQ, " and ") + " but not " + String.Join(missQ, " or "), hints);
+    }
+
+    /*
+     * MissingRelationalHint - Explains a relational operator rejected on a type that has some of
+     * the family but not this one, which otherwise reads as "not numeric" with no mention of the
+     * operators the type does have.
+     */
+    List[String] func MissingRelationalHint(String lhsClass, String op, IrType left, IrType right) {
+        let List[String] hints = new List[String]();
+        match (left) {
+            case IrEnumType(le) {
+                match (right) {
+                    case IrEnumType(re) {
+                        if (le.name == re.name) {
+                            hints.Add("an enum is a set of names, not an ordered range, so '" + op +
+                                      "' is not defined on '" + self.mangler.DisplayName(le.name) + "'");
+                            hints.Add("compare the values instead: 'a as int " + op + " b as int'");
+                            hints.Add("'==' and '!=' do work directly, and 'match' covers one arm per member");
+                            return hints;
+                        }
+                    }
+                    default { }
+                }
+            }
+            default { }
+        }
+
+        if (lhsClass.Length() == 0) { return hints; }
+        let List[String] rel = self.Relational();
+        let List[String] have = new List[String]();
+        let int i = 0;
+        while (i < rel.Length()) {
+            if (IsSome(self.sym.LookupOperator(lhsClass, rel.Get(i), 1))) {
+                have.Add("'" + rel.Get(i) + "'");
+            }
+            i = i + 1;
+        }
+        if (have.Length() == 0) { return hints; }
+
+        let String shown = self.mangler.DisplayName(lhsClass);
+        hints.Add("'" + shown + "' overloads " + String.Join(have, " and ") + ", but not '" + op +
+                  "' - relational operators are each declared separately, none derives from another");
+        hints.Add("add 'public operator bool func " + op + "(" + shown + " other) { ... }'");
+        return hints;
+    }
+
+    /*
+     * WarnUnsafeManagedTemporary - Warns when an unsafe block builds a managed value it therefore never releases.
+     */
+    void func WarnUnsafeManagedTemporary(IrBlock body, ResolveCtx ctx) {
+        let UnsafeAlloc st = new UnsafeAlloc(self);
+        match (self.sym.IntrinsicOrNull(Roles.Retain())) { case Some(n) { st.retain = n; } case None { } }
+        match (self.sym.IntrinsicOrNull(Roles.Release())) { case Some(n) { st.release = n; } case None { } }
+        st.Run(body);
+        if (st.handManaged) { return; }
+        match (st.found) {
+            case None { }
+            case Some(site) {
+                let List[String] hints = new List[String]();
+                hints.Add("'unsafe' turns off reference counting for the whole block, including " +
+                          "values like this one that it did not need to be turned off for");
+                hints.Add("move it out of the block, or bind it outside and use the binding here");
+                self.diag.Warn(Codes.UnsafeAllocatingTemporary(), ctx.file, Exprs2.SpanOf(site),
+                    "this builds a '" + self.Describe(Exprs2.TypeOf(site)) +
+                    "' inside an 'unsafe' block, where it is never released", hints);
+            }
+        }
+    }
+
+    /*
+     * ResolveExpr - One expression, with the source span carried onto the IR node when the
+     * resolver did not set a more precise one.
+     */
+    IrExpr func ResolveExpr(Expr e, ResolveCtx ctx) {
+        let ResolveCtx c = ctx;
+        if (IsSome(ctx.expected)) {
+            let bool keep = false;
+            match (e) {
+                case CallExpr(x) { keep = true; }
+                case TernaryExpr(x) { keep = true; }
+                default { }
+            }
+            if (!keep) { c = ctx.NoExpected(); }
+        }
+        let IrExpr r = self.ResolveExprCore(e, c);
+        if (TS.IsNone(Exprs2.SpanOf(r))) { Exprs2.SetSpan(r, Exprs.Span(e)); }
+        return r;
+    }
+
+    /*
+     * ResolveExprCore - The dispatch over every expression node
+     */
+    IrExpr func ResolveExprCore(Expr e, ResolveCtx ctx) {
+        match (e) {
+            case PoisonExpr(p) { return self.Poison(Exprs.Span(e)); }
+
+            case ScopedNameExpr(sn) {
+                self.diag.Error(Codes.ScopeNotEnclosing(), ctx.file, sn.span,
+                    "a scope qualifier is only meaningful inside a realm or process");
+                return self.Poison(Exprs.Span(e));
+            }
+
+            case IntLitExpr(il) {
+                match (Literals.ParseInt(il.value)) {
+                    case Parsed(v, ty, ct) {
+                        return IrExpr.IrLitInt(new IrLitInt(v, self.t.Prim(ty), ct));
+                    }
+                    case Bad {
+                        self.diag.Error(Codes.TypeMismatch(), ctx.file, Exprs.Span(e),
+                            "integer literal '" + il.value + "' does not fit in 64 bits");
+                        return IrExpr.IrLitInt(new IrLitInt(0L, self.t.Int(), Optional[String].None()));
+                    }
+                }
+            }
+            case CharLitExpr(cl) { return IrExpr.IrLitChar(new IrLitChar(cl.value, self.t.Char())); }
+            case FloatLitExpr(fl) {
+                return IrExpr.IrLitFloat(new IrLitFloat(fl.value, self.t.Prim(Literals.FloatType(fl.value))));
+            }
+            case BoolLitExpr(bl) { return IrExpr.IrLitBool(new IrLitBool(bl.value == "true", self.t.Bool())); }
+            case StrLitExpr(sl) {
+                self.WarnIfLooksInterpolated(sl, ctx);
+                return IrExpr.IrLitString(new IrLitString(sl.value, self.t.Str()));
+            }
+            case NullExpr(n) { return IrExpr.IrLitNull(new IrLitNull(self.t.Void())); }
+
+            case IdentExpr(ie) { return self.ResolveIdent(ie, ctx); }
+            case CastExpr(ce) { return self.ResolveCast(ce, ctx); }
+            case PostfixExpr(pf) { return self.ResolvePostfix(pf, ctx); }
+            case UnaryExpr(un) { return self.ResolveUnary(un, ctx); }
+            case BinExpr(be) { return self.ResolveBin(be, ctx); }
+            case CallExpr(ce) { return self.ResolveCall(ce, ctx); }
+            case CatchCallExpr(cce) { return self.ResolveCatchCall(cce, ctx); }
+            case MemberAccessExpr(ma) { return self.ResolveMemberAccess(ma, ctx); }
+            case NewExpr(ne) { return self.ResolveNew(ne, ctx); }
+            case ArrayLitExpr(al) { return self.ResolveArrayLit(al, ctx); }
+            case IndexExpr(ix) { return self.ResolveIndex(ix, ctx); }
+            case GenericTypeRefExpr(g) { return self.ResolveGenericTypeRef(g, ctx); }
+
+            case SizeofExpr(so) {
+                self.CheckType(Optional.Some(so.typeName), ctx, so.span, false);
+                return IrExpr.IrSizeof(new IrSizeof(self.ResolveTypeSpec(so.typeName), self.t.SizeT()));
+            }
+            case DefaultExpr(de) {
+                self.CheckType(Optional.Some(de.typeName), ctx, de.span, false);
+                return IrExpr.IrDefault(new IrDefault(self.ResolveTypeSpec(de.typeName)));
+            }
+            case AddrOfExpr(ao) { return self.ResolveAddrOf(ao, ctx); }
+            case DerefExpr(dr) { return self.ResolveDeref(dr, ctx); }
+            case TernaryExpr(te) { return self.ResolveTernary(te, ctx); }
+            case InterpStrExpr(istr) {
+                let List[IrExpr] parts = new List[IrExpr]();
+                let int i = 0;
+                while (i < istr.parts.Length()) {
+                    parts.Add(self.EnsureString(self.ResolveExpr(istr.parts.Get(i), ctx), ctx));
+                    i = i + 1;
+                }
+                if (parts.Length() == 0) { return self.EmptyString(istr.span); }
+                return IrExpr.IrInterp(new IrInterp(parts, self.t.Str()));
+            }
+            default { return self.Poison(Exprs.Span(e)); }
+        }
+    }
+
+    /*
+     * ResolveCast - 'expr as T'. A user-defined 'as' operator on the DESTINATION class wins over
+     * the built-in conversions, which is what makes '42 as String' work.
+     */
+    IrExpr func ResolveCast(CastExpr ce, ResolveCtx ctx) {
+        self.CheckType(Optional.Some(ce.targetType), ctx, ce.span, true);
+        let IrExpr inner = self.ResolveExpr(ce.value, ctx);
+        let IrType to = self.ResolveTypeSpec(ce.targetType);
+
+        if (!Types.Same(Exprs2.TypeOf(inner), to)) {
+            let String destCls = self.DirectClassNameOf(to);
+            if (destCls.Length() > 0) {
+                match (self.FindAsOperator(destCls, Exprs2.TypeOf(inner))) {
+                    case Some(asOp) {
+                        self.CheckOperatorAccess(destCls, "as", ctx, ce.span);
+                        return self.StaticCallAt(asOp.cName, to, self.OneArg(inner), ce.span);
+                    }
+                    case None { }
+                }
+            }
+        }
+        self.CheckCast(inner, to, ctx);
+        return IrExpr.IrCast(new IrCast(to, inner));
+    }
+
+    /*
+     * ResolvePostfix - 'x++' and 'x--'. On a class they dispatch to a zero-parameter overload that
+     * mutates in place and returns void. On anything else they need an lvalue.
+     */
+    IrExpr func ResolvePostfix(PostfixExpr pf, ResolveCtx ctx) {
+        let IrExpr opnd = self.ResolveExpr(pf.operand, ctx);
+        let String sym = Ops.PostfixSym(pf.op);
+
+        let String pfCls = self.DirectClassNameOf(Exprs2.TypeOf(opnd));
+        if (pfCls.Length() > 0) {
+            match (self.sym.LookupOperator(pfCls, sym, 0)) {
+                case Some(pfOp) {
+                    self.CheckOperatorAccess(pfCls, sym, ctx, pf.span);
+                    return self.StaticCallAt(pfOp.cName, self.t.Void(), self.OneArg(opnd), pf.span);
+                }
+                case None { }
+            }
+        }
+
+        if (Types.IsError(Exprs2.TypeOf(opnd))) { return self.Poison(pf.span); }
+
+        if (!self.IsStorage(opnd)) {
+            self.diag.Error(Codes.NotAnLvalue(), ctx.file, pf.span,
+                "'" + sym + "' needs a variable, field, or element to modify");
+        } else {
+            let bool isPtr = false;
+            match (Exprs2.TypeOf(opnd)) { case IrPtrType(p) { isPtr = true; } default { } }
+            if (isPtr) {
+                if (!ctx.inUnsafe) {
+                    self.diag.Error(Codes.UnsafeRequired(), ctx.file, pf.span,
+                        "pointer '" + sym + "' requires an 'unsafe' block");
+                }
+            } else if (!self.IsArith(Exprs2.TypeOf(opnd))) {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, pf.span,
+                    "'" + sym + "' requires a numeric operand, got '" +
+                    self.Describe(Exprs2.TypeOf(opnd)) + "'");
+            }
+        }
+        return IrExpr.IrPostfix(new IrPostfix(pf.op, opnd, Exprs2.TypeOf(opnd)));
+    }
+
+    /*
+     * IsStorage - True for the expression forms that name storage and so may be modified
+     */
+    bool func IsStorage(IrExpr e) {
+        match (e) {
+            case IrVar(x) { return true; }
+            case IrGlobal(x) { return true; }
+            case IrFieldLoad(x) { return true; }
+            case IrIndex(x) { return true; }
+            case IrDeref(x) { return true; }
+            default { return false; }
+        }
+    }
+
+    /*
+     * ResolveAddrOf - '&x', which needs unsafe and needs something that has an address
+     */
+    IrExpr func ResolveAddrOf(AddrOfExpr ao, ResolveCtx ctx) {
+        if (!ctx.inUnsafe) {
+            self.diag.Error(Codes.UnsafeRequired(), ctx.file, ao.span, "address-of '&' requires an 'unsafe' block");
+        }
+        let IrExpr target = self.ResolveExpr(ao.target, ctx);
+        if (Types.IsError(Exprs2.TypeOf(target))) { return self.Poison(ao.span); }
+
+        let bool ok = self.IsStorage(target);
+        match (target) { case IrSelfExpr(x) { ok = true; } default { } }
+        if (!ok) {
+            let List[String] hints = new List[String]();
+            hints.Add("bind the value to a local first, then take its address");
+            self.diag.Error(Codes.NotAnLvalue(), ctx.file, ao.span,
+                "address-of '&' needs a variable, field, or element; this operand has no address",
+                hints);
+        }
+        return IrExpr.IrAddrOf(new IrAddrOf(target, self.t.Ptr(Exprs2.TypeOf(target))));
+    }
+
+    /*
+     * ResolveDeref - '*p', which needs unsafe and needs a pointer
+     */
+    IrExpr func ResolveDeref(DerefExpr dr, ResolveCtx ctx) {
+        if (!ctx.inUnsafe) {
+            self.diag.Error(Codes.UnsafeRequired(), ctx.file, dr.span, "pointer dereference '*' requires an 'unsafe' block");
+        }
+        let IrExpr ptr = self.ResolveExpr(dr.ptr, ctx);
+        if (Types.IsError(Exprs2.TypeOf(ptr))) { return self.Poison(dr.span); }
+
+        let IrType inner = self.t.Error();
+        match (Exprs2.TypeOf(ptr)) {
+            case IrPtrType(pt) { inner = pt.inner; }
+            default {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, dr.span,
+                    "pointer dereference '*' requires a pointer, got '" +
+                    self.Describe(Exprs2.TypeOf(ptr)) + "'");
+            }
+        }
+        return IrExpr.IrDeref(new IrDeref(ptr, inner));
+    }
+
+    /*
+     * ResolveTernary - 'c ? a : b'. The two arms are unified, and a throwing call is forbidden in
+     * all three positions, since there would be nowhere to put its result.
+     */
+    IrExpr func ResolveTernary(TernaryExpr te, ResolveCtx ctx) {
+        let IrExpr cond = self.ResolveExpr(te.cond, ctx);
+        self.ForbidNestedThrows(cond, ctx, false);
+        self.CheckCondition(cond, ctx, false);
+
+        let IrExpr then = self.ResolveExpr(te.then, ctx);
+        let IrExpr els = self.ResolveExpr(te.otherwise, ctx);
+        self.ForbidNestedThrows(then, ctx, false);
+        self.ForbidNestedThrows(els, ctx, false);
+
+        if (Types.IsError(Exprs2.TypeOf(then)) || Types.IsError(Exprs2.TypeOf(els))) {
+            return self.Poison(te.span);
+        }
+        match (self.UnifyTernary(then, els)) {
+            case Some(u) {
+                return IrExpr.IrTernary(new IrTernary(cond, self.CoerceTo(then, u), self.CoerceTo(els, u), u));
+            }
+            case None {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, te.span,
+                    "ternary branches have incompatible types '" +
+                    self.Describe(Exprs2.TypeOf(then)) + "' and '" +
+                    self.Describe(Exprs2.TypeOf(els)) + "'");
+                return IrExpr.IrTernary(new IrTernary(cond, then, els, Exprs2.TypeOf(then)));
+            }
+        }
+    }
+
+    /*
+     * ResolveUnary - '!', '-' and '~'. Each dispatches to a zero-parameter overload when the
+     * operand is a class that declares one.
+     */
+    IrExpr func ResolveUnary(UnaryExpr un, ResolveCtx ctx) {
+        let IrExpr operand = self.ResolveExpr(un.operand, ctx);
+        if (Types.IsError(Exprs2.TypeOf(operand))) { return self.Poison(un.span); }
+
+        let String sym = Ops.UnSym(un.op);
+        let String opCls = self.DirectClassNameOf(Exprs2.TypeOf(operand));
+        if (opCls.Length() > 0) {
+            match (self.sym.LookupOperator(opCls, sym, 0)) {
+                case Some(uop) {
+                    self.CheckOperatorAccess(opCls, sym, ctx, un.span);
+                    return self.StaticCallAt(uop.cName, self.ResolveType(uop.type), self.OneArg(operand), un.span);
+                }
+                case None { }
+            }
+        }
+
+        let IrType ot = Exprs2.TypeOf(operand);
+        let bool isBool = false;
+        match (ot) { case IrPrimType(p) { isBool = p.cName == "bool"; } default { } }
+
+        if (un.op == UnOp.Not && !isBool) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, un.span,
+                "operator '!' requires 'bool', got '" + self.Describe(ot) + "'");
+        } else if (un.op == UnOp.Neg && !self.IsArith(ot)) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, un.span,
+                "unary '-' requires a numeric operand, got '" + self.Describe(ot) + "'");
+        } else if (un.op == UnOp.BitNot && !self.IsInteger(ot)) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, un.span,
+                "operator '~' requires an integer operand, got '" + self.Describe(ot) + "'");
+        }
+
+        let IrType rt = un.op == UnOp.Not ? self.t.Bool() : ot;
+        return IrExpr.IrUnaryOp(new IrUnaryOp(un.op, operand, rt));
+    }
+
+    /*
+     * CheckOpArg - Coerces and checks the right operand of a user-defined binary operator against
+     * the parameter it declares
+     */
+    IrExpr func CheckOpArg(Symbol op, IrExpr right, ResolveCtx ctx) {
+        match (op.sig) {
+            case None { return right; }
+            case Some(g) {
+                if (g.params.Length() != 1) { return right; }
+                let IrType pt = self.ResolveTypeSpec(g.params.Get(0).type);
+                let IrExpr coerced = self.Coerce(right, pt, ctx);
+                let bool isResult = false;
+                match (Exprs2.TypeOf(coerced)) { case IrResultType(r) { isResult = true; } default { } }
+                if (!isResult && !self.Assignable(coerced, pt)) {
+                    let String owner = "";
+                    match (op.owner) { case Some(o) { owner = o; } case None { } }
+                    self.diag.Error(Codes.ArgTypeMismatch(), ctx.file, Exprs2.SpanOf(coerced),
+                        "operator '" + op.name + "' on '" + self.mangler.DisplayName(owner) +
+                        "' takes '" + self.Describe(pt) + "', got '" +
+                        self.Describe(Exprs2.TypeOf(coerced)) + "'");
+                }
+                return coerced;
+            }
+        }
+    }
+
+    /*
+     * ResolveBin - A binary expression. The order of the arms IS the language's dispatch order.
+     */
+    IrExpr func ResolveBin(BinExpr be, ResolveCtx ctx) {
+        let IrExpr left = self.ResolveExpr(be.left, ctx);
+        let IrExpr right = self.ResolveExpr(be.right, ctx);
+        if (Types.IsError(Exprs2.TypeOf(left)) || Types.IsError(Exprs2.TypeOf(right))) {
+            return self.Poison(be.span);
+        }
+
+        let IrType lt = Exprs2.TypeOf(left);
+        let IrType rt = Exprs2.TypeOf(right);
+        let String sym = Ops.BinSym(be.op);
+        let bool isEq = be.op == BinOp.Eq || be.op == BinOp.Ne;
+
+        if (be.op == BinOp.Add && (Types.IsString(lt) || Types.IsString(rt))) {
+            let String stringClass = self.StringClass();
+            let String cn = "";
+            match (self.sym.LookupOperator(stringClass, "+")) {
+                case Some(sop) { cn = sop.cName; }
+                case None {
+                    self.diag.Error(Codes.MissingIntrinsic(), ctx.file, be.span,
+                        "String defines no '+' operator for concatenation");
+                    cn = self.mangler.Operator(stringClass, "+", new List[Param](), false);
+                }
+            }
+            let List[IrExpr] args = new List[IrExpr]();
+            args.Add(self.EnsureString(left, ctx));
+            args.Add(self.EnsureString(right, ctx));
+            return self.StaticCallAt(cn, self.t.Str(), args, be.span);
+        }
+
+        let bool eitherNull = false;
+        match (left) { case IrLitNull(x) { eitherNull = true; } default { } }
+        match (right) { case IrLitNull(x) { eitherNull = true; } default { } }
+        if (isEq && eitherNull) {
+            if (!self.ComparableEq(left, right)) { self.ReportNotComparable(sym, lt, rt, ctx, be.span); }
+            return IrExpr.IrBinOp(new IrBinOp(be.op, left, right, self.t.Bool()));
+        }
+
+        let String lhsClass = self.DirectClassNameOf(lt);
+        if (lhsClass.Length() > 0) {
+            match (self.sym.LookupOperator(lhsClass, sym, 1)) {
+                case Some(op) {
+                    self.CheckOperatorAccess(lhsClass, sym, ctx, be.span);
+                    let IrExpr arg = self.CheckOpArg(op, right, ctx);
+                    let List[IrExpr] args = new List[IrExpr]();
+                    args.Add(left);
+                    args.Add(arg);
+                    return self.StaticCallAt(op.cName, self.ResolveType(op.type), args, be.span);
+                }
+                case None { }
+            }
+        }
+
+        // '==' and '!=' DERIVE from each other: declaring only one gives you both
+        if (isEq && lhsClass.Length() > 0) {
+            let String mirror = be.op == BinOp.Eq ? "!=" : "==";
+            match (self.sym.LookupOperator(lhsClass, mirror, 1)) {
+                case Some(eqOp) {
+                    let bool retsBool = false;
+                    match (self.ResolveType(eqOp.type)) {
+                        case IrPrimType(p) { retsBool = p.cName == "bool"; }
+                        default { }
+                    }
+                    if (retsBool) {
+                        self.CheckOperatorAccess(lhsClass, mirror, ctx, be.span);
+                        let IrExpr arg = self.CheckOpArg(eqOp, right, ctx);
+                        let List[IrExpr] args = new List[IrExpr]();
+                        args.Add(left);
+                        args.Add(arg);
+                        let IrExpr call = self.StaticCallAt(eqOp.cName, self.t.Bool(), args, be.span);
+                        return IrExpr.IrUnaryOp(new IrUnaryOp(UnOp.Not, call, self.t.Bool()));
+                    }
+                }
+                case None { }
+            }
+        }
+
+        // Pointer arithmetic
+        let bool lIsPtr = false;
+        match (lt) { case IrPtrType(p) { lIsPtr = true; } default { } }
+        if (lIsPtr && (be.op == BinOp.Add || be.op == BinOp.Sub) && Types.IsNumeric(rt)) {
+            if (!ctx.inUnsafe) {
+                self.diag.Error(Codes.UnsafeRequired(), ctx.file, be.span, "pointer arithmetic requires an 'unsafe' block");
+            }
+            return IrExpr.IrBinOp(new IrBinOp(be.op, left, right, lt));
+        }
+
+        // '&&' and '||' are not overloadable and take bool only
+        if (be.op == BinOp.And || be.op == BinOp.Or) {
+            if (!self.IsBoolType(lt) || !self.IsBoolType(rt)) {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, be.span,
+                    "operator '" + sym + "' requires 'bool' operands, got '" +
+                    self.Describe(lt) + "' and '" + self.Describe(rt) + "'");
+            }
+            return IrExpr.IrBinOp(new IrBinOp(be.op, left, right, self.t.Bool()));
+        }
+
+        // Two values of one union type compare through that union's generated structural equality
+        if (isEq) {
+            match (lt) {
+                case IrUnionType(lu) {
+                    match (rt) {
+                        case IrUnionType(ru) {
+                            if (lu.name == ru.name) {
+                                self.WarnOnUnionComparison(lu.name, ctx, be.span);
+                                let List[IrExpr] args = new List[IrExpr]();
+                                args.Add(left);
+                                args.Add(right);
+                                let IrExpr call = self.StaticCallAt(self.mangler.UnionEq(lu.name), self.t.Bool(), args, be.span);
+                                if (be.op == BinOp.Eq) { return call; }
+                                return IrExpr.IrUnaryOp(new IrUnaryOp(UnOp.Not, call, self.t.Bool()));
+                            }
+                        }
+                        default { }
+                    }
+                }
+                default { }
+            }
+        }
+
+        if (isEq) {
+            if (!self.ComparableEq(left, right)) { self.ReportNotComparable(sym, lt, rt, ctx, be.span); }
+            return IrExpr.IrBinOp(new IrBinOp(be.op, left, right, self.t.Bool()));
+        }
+
+        // Relational
+        if (be.op == BinOp.Lt || be.op == BinOp.Gt || be.op == BinOp.Le || be.op == BinOp.Ge) {
+            if (!(self.IsArith(lt) && self.IsArith(rt))) {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, be.span,
+                    "operator '" + sym + "' requires numeric operands, got '" + self.Describe(lt) +
+                    "' and '" + self.Describe(rt) + "'", self.MissingRelationalHint(lhsClass, sym, lt, rt));
+            } else {
+                self.CheckMixedSignedness(be.op, left, right, ctx, be.span);
+            }
+            let IrType ct = self.NumRank(lt) >= self.NumRank(rt) ? lt : rt;
+            return IrExpr.IrBinOp(new IrBinOp(be.op, self.InType(left, ct), self.InType(right, ct), self.t.Bool()));
+        }
+
+        // Bitwise and shifts
+        if (be.op == BinOp.BitAnd || be.op == BinOp.BitOr || be.op == BinOp.BitXor ||
+            be.op == BinOp.Shl || be.op == BinOp.Shr) {
+            if (!(self.IsInteger(lt) && self.IsInteger(rt))) {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, be.span,
+                    "operator '" + sym + "' requires integer operands, got '" + self.Describe(lt) +
+                    "' and '" + self.Describe(rt) + "'");
+            }
+            self.CheckShiftCount(be.op, lt, right, ctx, Exprs.Span(be.right));
+
+            // A shift resolves at the LEFT operand's type. The count keeps its own
+            if (be.op == BinOp.Shl || be.op == BinOp.Shr) {
+                return IrExpr.IrBinOp(new IrBinOp(be.op, self.InType(left, lt), right, lt));
+            }
+            let IrType bt = self.NumRank(lt) >= self.NumRank(rt) ? lt : rt;
+            return IrExpr.IrBinOp(new IrBinOp(be.op, self.InType(left, bt), self.InType(right, bt), bt));
+        }
+
+        // Arithmetic
+        if (!(self.IsArith(lt) && self.IsArith(rt))) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, be.span,
+                "operator '" + sym + "' cannot be applied to '" + self.Describe(lt) + "' and '" +
+                self.Describe(rt) + "'");
+        }
+        if (be.op == BinOp.Mod && self.IsArith(lt) && self.IsArith(rt) &&
+            !(self.IsInteger(lt) && self.IsInteger(rt))) {
+            let List[String] hints = new List[String]();
+            hints.Add("for a floating-point remainder, call the library's Math function instead");
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, be.span,
+                "operator '%' requires integer operands, got '" + self.Describe(lt) + "' and '" +
+                self.Describe(rt) + "'", hints);
+        }
+
+        self.CheckZeroDivisor(be.op, right, ctx, Exprs.Span(be.right));
+        self.CheckMixedSignedness(be.op, left, right, ctx, be.span);
+        self.WarnOnCharAddition(be.op, lt, rt, ctx, be.span);
+        let IrType ty = self.NumRank(lt) >= self.NumRank(rt) ? lt : rt;
+        return IrExpr.IrBinOp(new IrBinOp(be.op, self.InType(left, ty), self.InType(right, ty), ty));
+    }
+
+    /*
+     * IsBoolType - True for exactly 'bool'
+     */
+    bool func IsBoolType(IrType ty) {
+        match (ty) { case IrPrimType(p) { return p.cName == "bool"; } default { return false; } }
+    }
+
+    /*
+     * ReportNotComparable - The shared 'these two can't be compared' diagnostic
+     */
+    void func ReportNotComparable(String sym, IrType lt, IrType rt, ResolveCtx ctx, TextSpan span) {
+        self.diag.Error(Codes.TypeMismatch(), ctx.file, span,
+            "'" + sym + "' operands are not comparable: '" + self.Describe(lt) + "' and '" +
+            self.Describe(rt) + "'");
+    }
+
+    /*
+     * WarnOnCharAddition - '+' on two chars adds codepoints. It doesn't join text, and that is
+     * almost never what was meant
+     */
+    void func WarnOnCharAddition(BinOp op, IrType l, IrType r, ResolveCtx ctx, TextSpan span) {
+        if (op != BinOp.Add || !Types.IsChar(l) || !Types.IsChar(r)) { return; }
+        let List[String] hints = new List[String]();
+        hints.Add("the result is a 'char', so ''a' + 'b'' is codepoint 195, not \"ab\"");
+        hints.Add("to build text, convert one side first: 'a as String + b'");
+        hints.Add("if the codepoint arithmetic is what you meant, say so with a cast: " + "'a as int + b as int'");
+        self.diag.Warn(Codes.CharArithmetic(), ctx.file, span,
+            "'+' on two 'char' values adds their codepoints; it does not join them into text", hints);
+    }
+
+    /*
+     * CheckShiftCount - Rejects a literal shift count outside [0, width).
+     */
+    void func CheckShiftCount(BinOp op, IrType shifted, IrExpr count, ResolveCtx ctx, TextSpan span) {
+        if (op != BinOp.Shl && op != BinOp.Shr) { return; }
+        match (self.LiteralValue(count)) {
+            case None { }
+            case Some(n) {
+                match (shifted) {
+                    case IrPrimType(p) {
+                        let int bits = PrimTypes.IntBits(p.cName);
+                        if (bits <= 0) { return; }
+                        if (n >= 0L && n < (bits as int64)) { return; }
+                        let List[String] hints = new List[String]();
+                        hints.Add(n < 0L
+                            ? "a negative shift count is undefined behaviour"
+                            : "the count must be between 0 and " + Int.ToString(bits - 1));
+                        self.diag.Error(Codes.BadShiftCount(), ctx.file, span,
+                            "shift count " + Long.ToString(n) + " is out of range for '" +
+                            self.Describe(shifted) + "' (" + Int.ToString(bits) + " bits)", hints);
+                    }
+                    default { }
+                }
+            }
+        }
+    }
+
+    /*
+     * CheckZeroDivisor - Rejects a literally zero integer divisor. It traps at runtime on every
+     * target, so there is no program for which it is correct.
+     */
+    void func CheckZeroDivisor(BinOp op, IrExpr divisor, ResolveCtx ctx, TextSpan span) {
+        if (op != BinOp.Div && op != BinOp.Mod) { return; }
+        if (!self.IsInteger(Exprs2.TypeOf(divisor))) { return; }
+        match (self.LiteralValue(divisor)) {
+            case None { return; }
+            case Some(n) { if (n != 0L) { return; } }
+        }
+        let List[String] hints = new List[String]();
+        hints.Add("this traps at runtime; guard the divisor or use a non-zero constant");
+        self.diag.Error(Codes.DivisionByZero(), ctx.file, span,
+            "integer " + (op == BinOp.Div ? "division" : "remainder") + " by a literal zero", hints);
+    }
+
+    /*
+     * CheckMixedSignedness - Rejects a signed operand mixed with an unsigned one for the operators
+     * whose ANSWER, not merely whose result type, depends on which signedness wins.
+     */
+    void func CheckMixedSignedness(BinOp op, IrExpr left, IrExpr right, ResolveCtx ctx, TextSpan span) {
+        if (op != BinOp.Div && op != BinOp.Mod && op != BinOp.Lt && op != BinOp.Gt &&
+            op != BinOp.Le && op != BinOp.Ge) { return; }
+
+        let IrType l = Exprs2.TypeOf(left);
+        let IrType r = Exprs2.TypeOf(right);
+
+        let bool lPrim = false;
+        let bool rPrim = false;
+        let bool lUns = false;
+        let bool rUns = false;
+
+        match (l) { case IrPrimType(p) { lPrim = true; lUns = PrimTypes.IsUnsignedCanon(p.cName); } default { } }
+        match (r) { case IrPrimType(p) { rPrim = true; rUns = PrimTypes.IsUnsignedCanon(p.cName); } default { } }
+        if (!lPrim || !rPrim) { return; }
+        if (lUns == rUns) { return; }
+
+        let IrExpr signedSide = lUns ? right : left;
+        let IrType signed = lUns ? r : l;
+        let IrType unsigned = lUns ? l : r;
+
+        match (self.LiteralValue(signedSide)) {
+            case Some(known) {
+                if (known >= 0L && self.FitsInType(known, unsigned)) { return; }
+            }
+            case None { }
+        }
+
+        let IrType target = self.NumRank(l) >= self.NumRank(r) ? l : r;
+        let bool targetUns = false;
+        match (target) { case IrPrimType(p) { targetUns = PrimTypes.IsUnsignedCanon(p.cName); } default { } }
+        if (!targetUns && self.NumRank(unsigned) < self.NumRank(signed)) { return; }
+
+        let String verb = (op == BinOp.Div || op == BinOp.Mod) ? "compute" : "compare";
+        let IrType lost = targetUns ? signed : unsigned;
+        let String lostAs = targetUns ? "negative values wrap" : "large values go negative";
+
+        let List[String] hints = new List[String]();
+        hints.Add("'" + Ops.BinSym(op) + "' resolves at '" + self.Describe(target) + "', so the '" +
+                  self.Describe(lost) + "' side converts into it and " + lostAs +
+                  " - which changes the answer rather than just its type");
+        hints.Add("cast the side you mean: 'x as " + self.Describe(signed) + "' to " + verb +
+                  " as signed, or 'x as " + self.Describe(unsigned) + "' to " + verb + " as unsigned");
+        if (self.NumRank(signed) < 5 && self.NumRank(unsigned) < 5) {
+            hints.Add("or widen both sides to 'int64', which holds every value of either type");
+        }
+        self.diag.Error(Codes.MixedSignedness(), ctx.file, span,
+            "operator '" + Ops.BinSym(op) + "' mixes signed '" + self.Describe(signed) +
+            "' with unsigned '" + self.Describe(unsigned) + "'", hints);
+    }
+
+    /*
+     * FitsInType - True when a known constant is representable in a primitive.
+     */
+    bool func FitsInType(int64 n, IrType ty) {
+        match (ty) {
+            case IrPrimType(p) {
+                let int bits = PrimTypes.IntBits(p.cName);
+                if (bits == 0 || bits == 1 || bits == 64) { return true; }
+                let bool unsigned = PrimTypes.IsUnsignedCanon(p.cName);
+                return n >= self.RangeLo(bits, unsigned) && n <= self.RangeHi(bits, unsigned);
+            }
+            default { return true; }
+        }
+    }
+
+    /*
+     * ResolveIdent - A bare name. 'true', 'false', 'null' and 'self' are resolved here instead of
+     * being keywords, which is why 'self' outside an instance method is an undefined-name error
+     * with a message that says which of the two reasons applies.
+     */
+    IrExpr func ResolveIdent(IdentExpr ie, ResolveCtx ctx) {
+        let String name = ie.name;
+        if (name == "true") { return IrExpr.IrLitBool(new IrLitBool(true, self.t.Bool())); }
+        if (name == "false") { return IrExpr.IrLitBool(new IrLitBool(false, self.t.Bool())); }
+        if (name == "null") { return IrExpr.IrLitNull(new IrLitNull(self.t.Void())); }
+        if (name == "self") {
+            if (!ctx.isStatic && ctx.curClass.Length() > 0) {
+                return IrExpr.IrSelfExpr(new IrSelfExpr(ctx.curClass, self.t.ClassRef(ctx.curClass)));
+            }
+            self.diag.Error(Codes.UndefinedVariable(), ctx.file, ie.span,
+                ctx.curClass.Length() == 0
+                    ? "'self' is only valid inside an instance method"
+                    : "'self' is not available in a static context");
+            return IrExpr.IrSelfExpr(new IrSelfExpr(ctx.curClass, self.t.ClassRef(ctx.curClass)));
+        }
+
+        match (ctx.locals.Lookup(name)) {
+            case Some(lt) { return IrExpr.IrVar(new IrVar(name, lt, ctx.locals.IsRef(name))); }
+            case None { }
+        }
+        match (self.processState.Find(name)) {
+            case Some(slot) {
+                self.ReportPendingProcessState(name, ctx, ie.span);
+                return slot;
+            }
+            case None { }
+        }
+
+        if (self.ClassInScope(name)) {
+            return IrExpr.IrVar(new IrVar(name, self.t.ClassRef(name), false));
+        }
+        let Optional[Symbol] fsym = self.LookupFreeFuncVisible(name);
+        if (self.FuncInScope(fsym)) {
+            match (fsym) {
+                case Some(f) { return self.FuncRefValue(f, name, ie, ctx); }
+                case None { }
+            }
+        }
+        let String msg = "";
+        if (self.sym.IsField(ctx.curClass, name)) {
+            msg = ctx.isStatic
+                ? "'" + name + "' is an instance field and cannot be used in a static context"
+                : "'" + name + "' is a field; write 'self." + name + "'";
+        } else if (self.sym.IsClass(name)) {
+            msg = "'" + self.mangler.DisplayName(name) + "' is not in scope; import its module";
+        } else if (!self.ReportNotVisible("name", name, ctx.file, ie.span)) {
+            msg = "'" + name + "' is not defined";
+        }
+        if (msg.Length() > 0) {
+            self.diag.Error(Codes.UndefinedVariable(), ctx.file, ie.span, msg);
+        }
+        return IrExpr.IrVar(new IrVar(name, self.t.Error(), false));
+    }
+
+    /*
+     * FuncRefValue - A function used as a value. Four shapes can't be one, and each says why.
+     */
+    IrExpr func FuncRefValue(Symbol f, String name, IdentExpr ie, ResolveCtx ctx) {
+        if (self.sym.IsOverloadedFunc(name)) {
+            self.diag.Error(Codes.AmbiguousOverload(), ctx.file, ie.span,
+                "cannot take the address of overloaded function '" + name + "'");
+            return self.Poison(ie.span);
+        }
+        match (f.sig) {
+            case None { return self.Poison(ie.span); }
+            case Some(g) {
+                if (g.isEntry) {
+                    self.diag.Error(Codes.CallToEntry(), ctx.file, ie.span,
+                        "'" + name + "' is an entry point and cannot be used as a value");
+                    return self.Poison(ie.span);
+                }
+                if (g.isThrows) {
+                    self.diag.Error(Codes.TypeMismatch(), ctx.file, ie.span,
+                        "'" + name + "' is a 'throws' function and cannot be used as a " +
+                        "function-pointer value");
+                    return IrExpr.IrVar(new IrVar(name, self.t.Int(), false));
+                }
+                let int i = 0;
+                while (i < g.params.Length()) {
+                    if (g.params.Get(i).isRef) {
+                        self.diag.Error(Codes.TypeMismatch(), ctx.file, ie.span,
+                            "'" + name + "' has a 'ref' parameter and cannot be used as a " +
+                            "function-pointer value (func(...) -> R types cannot express which " +
+                            "parameters are 'ref')");
+                        return IrExpr.IrVar(new IrVar(name, self.t.Int(), false));
+                    }
+                    i = i + 1;
+                }
+                let List[IrType] ps = new List[IrType]();
+                let int j = 0;
+                while (j < g.params.Length()) {
+                    ps.Add(self.ResolveTypeSpec(g.params.Get(j).type));
+                    j = j + 1;
+                }
+                return IrExpr.IrFuncRef(new IrFuncRef(f.cName, self.FnPtr(self.ResolveType(g.returnType), ps)));
+            }
+        }
+    }
+
+    /*
+     * ResolveMemberAccess - 'obj.member'. An enum constant and a union variant are both written
+     * this way and neither is a field, so both are recognised before anything is resolved.
+     */
+    IrExpr func ResolveMemberAccess(MemberAccessExpr ma, ResolveCtx ctx) {
+        match (ma.object) {
+            case IdentExpr(eid) {
+                if (IsNone(ctx.locals.Lookup(eid.name))) {
+                    if (self.sym.IsEnum(eid.name)) {
+                        if (!self.sym.IsEnumMember(eid.name, ma.member)) {
+                            self.diag.Error(Codes.UndefinedVariable(), ctx.file, ma.span,
+                                "enum '" + eid.name + "' has no member '" + ma.member + "'");
+                        }
+                        let IrEnumConst ec = new IrEnumConst(eid.name, ma.member, self.t.EnumType(eid.name));
+                        ec.span = ma.span;
+                        return IrExpr.IrEnumConst(ec);
+                    }
+                    if (self.sym.IsUnion(eid.name)) {
+                        return self.ReportUnionMemberAccess(eid.name, ma, ctx);
+                    }
+                }
+            }
+            default { }
+        }
+
+        let IrExpr obj = self.ResolveExpr(ma.object, ctx);
+        if (Types.IsError(Exprs2.TypeOf(obj))) { return self.Poison(ma.span); }
+
+        let String cls = self.ClassNameOf(Exprs2.TypeOf(obj));
+        if (cls.Length() == 0) {
+            self.diag.Error(Codes.UndefinedVariable(), ctx.file, ma.span,
+                "'" + self.Describe(Exprs2.TypeOf(obj)) + "' has no member '" + ma.member +
+                "'; only class types have fields");
+            return self.Poison(ma.span);
+        }
+
+        let IrType fieldType = self.t.Int();
+        match (self.sym.FieldType(cls, ma.member)) {
+            case Some(ft) {
+                fieldType = self.ResolveTypeSpec(ft);
+                self.CheckMemberAccess(cls, ma.member, ctx, ma.span);
+            }
+            case None {
+                if (self.notVisible.Has(ctx.file + "|" + cls)) { return self.Poison(ma.span); }
+                if (!self.HasOpaqueFields(cls)) {
+                    self.diag.Error(Codes.UndefinedVariable(), ctx.file, ma.span,
+                        "'" + self.mangler.DisplayName(cls) + "' has no field '" + ma.member + "'");
+                }
+            }
+        }
+        return IrExpr.IrFieldLoad(new IrFieldLoad(obj, ma.member, fieldType));
+    }
+
+    /*
+     * ReportUnionMemberAccess - 'U.Variant' without parentheses.
+     */
+    IrExpr func ReportUnionMemberAccess(String uname, MemberAccessExpr ma, ResolveCtx ctx) {
+        let bool known = false;
+        match (self.sym.UnionDef(uname)) {
+            case Some(variants) {
+                let int i = 0;
+                while (i < variants.Length()) {
+                    if (variants.Get(i).name == ma.member) { known = true; }
+                    i = i + 1;
+                }
+            }
+            case None { }
+        }
+        if (known) {
+            let List[String] hints = new List[String]();
+            hints.Add("construct it by calling it: '" + uname + "." + ma.member + "()'");
+            self.diag.Error(Codes.UndefinedVariable(), ctx.file, ma.span,
+                "'" + uname + "." + ma.member + "' is a union variant, not a field", hints);
+        } else {
+            self.diag.Error(Codes.UndefinedVariable(), ctx.file, ma.span,
+                "union '" + uname + "' has no variant '" + ma.member + "'");
+        }
+        let IrUnionConstruct uc = new IrUnionConstruct(self.t.UnionType(uname), 0, new List[IrExpr]());
+        uc.span = ma.span;
+        return IrExpr.IrUnionConstruct(uc);
+    }
+
+    // TODO: resolve statements, calls coercion, ResolveClass/Process/Union/Enum, and safety walks
 }
