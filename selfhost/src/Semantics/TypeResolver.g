@@ -3796,5 +3796,2065 @@ class TypeResolver {
         return IrExpr.IrUnionConstruct(uc);
     }
 
-    // TODO: resolve statements, calls coercion, ResolveClass/Process/Union/Enum, and safety walks
+    /*
+     * CoerceArgs - Coerces each argument to its parameter's type and checks ref passing.
+     */
+    void func CoerceArgs(List[IrExpr] args, Optional[MethodSig] sig, ResolveCtx ctx, List[Expr] astArgs) {
+        match (sig) {
+            case None { }
+            case Some(g) {
+                let int i = 0;
+                while (i < args.Length() && i < g.params.Length()) {
+                    let Param p = g.params.Get(i);
+                    let IrType pt = self.ResolveTypeSpec(p.type);
+                    args.Set(i, self.Coerce(args.Get(i), pt, ctx));
+                    self.CheckAssign(args.Get(i), pt, "parameter '" + p.name + "'", ctx, Codes.ArgTypeMismatch());
+
+                    if (i < astArgs.Length()) {
+                        let bool argIsRef = false;
+                        match (astArgs.Get(i)) { case RefArgExpr(x) { argIsRef = true; } default { } }
+                        let TextSpan at = Exprs.Span(astArgs.Get(i));
+
+                        if (argIsRef && !p.isRef) {
+                            self.diag.Error(Codes.RefArgMismatch(), ctx.file, at,
+                                "argument " + Int.ToString(i + 1) + " is passed 'ref' but parameter '" +
+                                p.name + "' is not 'ref'");
+                        } else if (!argIsRef && p.isRef) {
+                            self.diag.Error(Codes.RefArgMismatch(), ctx.file, at,
+                                "parameter '" + p.name + "' is 'ref'; pass argument " +
+                                Int.ToString(i + 1) + " as 'ref ...'");
+                        } else if (argIsRef) {
+                            self.CheckLValue(args.Get(i), ctx);
+                            let IrType at2 = Exprs2.TypeOf(args.Get(i));
+                            if (!Types.Same(at2, pt) && !Types.IsError(at2)) {
+                                let List[String] hints = new List[String]();
+                                hints.Add("a 'ref' parameter takes the variable's address, so no " + "conversion can apply");
+                                self.diag.Error(Codes.RefArgMismatch(), ctx.file, at,
+                                    "'ref' argument " + Int.ToString(i + 1) + " must be exactly '" +
+                                    self.Describe(pt) + "', got '" + self.Describe(at2) + "'", hints);
+                            }
+                            args.Set(i, IrExpr.IrAddrOf(new IrAddrOf(args.Get(i), self.t.Ptr(at2))));
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+    }
+
+    /*
+     * BuildCall - The common tail of every resolved call: pick the overload, settle the C name,
+     * resolve the return type, coerce the arguments, then build the matching IR node.
+     */
+    IrExpr func BuildCall(List[Symbol] cands, Optional[Symbol] primary, List[IrExpr] args,
+                          String display, String fallbackCName, Optional[IrExpr] recv, ResolveCtx ctx, CallExpr ce) {
+        let Optional[Symbol] chosen = self.ChooseOverload(cands, primary, args, display, ctx, ce.span);
+        let String cn = fallbackCName;
+        let IrType ret = self.t.Void();
+        match (chosen) {
+            case Some(c) { cn = c.cName; ret = self.ResolveType(c.type); }
+            case None { }
+        }
+        self.CoerceArgs(args, self.SigOf(chosen), ctx, ce.args);
+        let bool canFail = false;
+        match (self.SigOf(chosen)) { case Some(g) { canFail = g.isThrows; } case None { } }
+
+        if (canFail) {
+            self.CheckThrowsHandled(ctx, ce.span);
+            match (recv) {
+                case None {
+                    return IrExpr.IrThrowsCall(new IrThrowsCall(cn, ret, self.t.Result(ret), args));
+                }
+                case Some(r) {
+                    return IrExpr.IrThrowsInstanceCall(new IrThrowsInstanceCall(r, cn, ret, self.t.Result(ret), args));
+                }
+            }
+        }
+        match (recv) {
+            case None { return IrExpr.IrStaticCall(new IrStaticCall(cn, ret, args)); }
+            case Some(r) { return IrExpr.IrInstanceCall(new IrInstanceCall(r, cn, ret, args)); }
+        }
+    }
+
+    /*
+     * CheckIndexIsInteger - A raw subscript lowers straight to C 'a[i]', so a non-integer index
+     * would otherwise reach the C compiler.
+     */
+    void func CheckIndexIsInteger(IrExpr idx, ResolveCtx ctx, TextSpan span) {
+        let IrType it = Exprs2.TypeOf(idx);
+        if (self.IsInteger(it)) { return; }
+        match (it) { case IrEnumType(e) { return; } default { } }
+        self.diag.Error(Codes.TypeMismatch(), ctx.file, span, "index must be an integer, got '" + self.Describe(it) + "'");
+    }
+
+    /*
+     * IndexGetter - The one-parameter '[]' overload on a class, or None
+     */
+    Optional[Symbol] func IndexGetter(String cls) {
+        match (self.sym.LookupOperator(cls, "[]")) {
+            case Some(op) {
+                match (op.sig) {
+                    case Some(g) { if (g.params.Length() == 1) { return Optional.Some(op); } }
+                    case None { }
+                }
+                return Optional[Symbol].None();
+            }
+            case None { return Optional[Symbol].None(); }
+        }
+    }
+
+    /*
+     * IndexSetter - The two-parameter '[]=' overload on a class, or None
+     */
+    Optional[Symbol] func IndexSetter(String cls) {
+        match (self.sym.LookupOperator(cls, "[]=")) {
+            case Some(op) {
+                match (op.sig) {
+                    case Some(g) { if (g.params.Length() == 2) { return Optional.Some(op); } }
+                    case None { }
+                }
+                return Optional[Symbol].None();
+            }
+            case None { return Optional[Symbol].None(); }
+        }
+    }
+
+    /*
+     * ElementTypeOf - The element type of an indexable, reporting what can't be indexed at all
+     */
+    IrType func ElementTypeOf(IrExpr obj, ResolveCtx ctx, TextSpan span) {
+        match (Exprs2.TypeOf(obj)) {
+            case IrArrayType(at) { return at.elem; }
+            case IrPtrType(pt) {
+                if (!ctx.inUnsafe) {
+                    self.diag.Error(Codes.UnsafeRequired(), ctx.file, span, "pointer indexing requires an 'unsafe' block");
+                }
+                return pt.inner;
+            }
+            default {
+                self.diag.Error(Codes.IndexOnNonCollection(), ctx.file, span,
+                    "'" + self.Describe(Exprs2.TypeOf(obj)) + "' cannot be indexed");
+                return self.t.Int();
+            }
+        }
+    }
+
+    /*
+     * ResolveIndex - 'a[i]', through a class '[]' overload, a fixed array, or a pointer
+     */
+    IrExpr func ResolveIndex(IndexExpr ix, ResolveCtx ctx) {
+        let IrExpr obj = self.ResolveExpr(ix.object, ctx);
+        let IrExpr idx = self.ResolveExpr(ix.index, ctx);
+        if (Types.IsError(Exprs2.TypeOf(obj)) || Types.IsError(Exprs2.TypeOf(idx))) {
+            return self.Poison(ix.span);
+        }
+
+        match (Exprs2.TypeOf(obj)) {
+            case IrClassRef(icr) {
+                match (self.IndexGetter(icr.className)) {
+                    case Some(getOp) {
+                        self.CheckOperatorAccess(icr.className, "[]", ctx, ix.span);
+                        let IrType idxType = self.ResolveTypeSpec(self.SigParam(getOp, 0));
+                        let IrExpr ci = self.Coerce(idx, idxType, ctx);
+                        self.CheckAssign(ci, idxType, "the index", ctx, Codes.TypeMismatch());
+                        let IrInstanceCall call = new IrInstanceCall(obj, getOp.cName,
+                            self.ResolveType(getOp.type), self.OneArg(ci));
+                        call.span = ix.span;
+                        return IrExpr.IrInstanceCall(call);
+                    }
+                    case None { }
+                }
+            }
+            default { }
+        }
+
+        let IrType elem = self.ElementTypeOf(obj, ctx, ix.span);
+        self.CheckIndexIsInteger(idx, ctx, Exprs.Span(ix.index));
+        return IrExpr.IrIndex(new IrIndex(obj, idx, elem));
+    }
+
+    /*
+     * SigParam - The type of a symbol's nth parameter, or int when there is none
+     */
+    TypeSpec func SigParam(Symbol s, int n) {
+        match (s.sig) {
+            case Some(g) {
+                if (n < g.params.Length()) { return g.params.Get(n).type; }
+                return Specs.Named("int");
+            }
+            case None { return Specs.Named("int"); }
+        }
+    }
+
+    /*
+     * ResolveNew - 'new T(...)'. Everything that is not a class in scope gets its own message,
+     * because "not a class" alone never says what to write instead.
+     */
+    IrExpr func ResolveNew(NewExpr ne, ResolveCtx ctx) {
+        let List[IrExpr] args = new List[IrExpr]();
+        let int i = 0;
+        while (i < ne.args.Length()) {
+            let Expr a = ne.args.Get(i);
+            match (a) {
+                case RefArgExpr(ra) { args.Add(self.ResolveExpr(ra.target, ctx)); }
+                default { args.Add(self.ResolveExpr(a, ctx)); }
+            }
+            i = i + 1;
+        }
+
+        let String typeName = Specs.ToSpecString(ne.type);
+        if (typeName == Specs.Poison()) { return self.Poison(ne.span); }
+        if (self.mangler.GenericFailed(typeName)) { return self.Poison(ne.span); }
+
+        if (self.sym.modules.Has(typeName)) {
+            let List[String] hints = new List[String]();
+            hints.Add("a module has no instances; call its members directly, as '" +
+                      self.mangler.DisplayName(typeName) + ".Member(...)'");
+            self.diag.Error(Codes.NewOnNonClass(), ctx.file, ne.span,
+                "'" + self.mangler.DisplayName(typeName) + "' is a module and cannot be instantiated",
+                hints);
+            return self.Poison(ne.span);
+        }
+
+        if (!self.ClassInScope(typeName)) {
+            self.ReportBadNew(ne, typeName, ctx);
+            return self.Poison(ne.span);
+        }
+
+        let bool checkedArgs = false;
+        match (self.sym.LookupMethod(typeName, Lifecycle.Init())) {
+            case Some(init) {
+                match (init.sig) {
+                    case Some(isig) {
+                        if (isig.params.Length() > 0) {
+                            self.CheckArgCount(init.sig, args.Length(),
+                                self.mangler.DisplayName(typeName) + " constructor", ctx, ne.span);
+                            self.CoerceArgs(args, init.sig, ctx, ne.args);
+                            checkedArgs = true;
+                        }
+                    }
+                    case None { }
+                }
+            }
+            case None { }
+        }
+        if (!checkedArgs && args.Length() > 0) {
+            self.diag.Error(Codes.WrongArgCount(), ctx.file, ne.span,
+                "'" + self.mangler.DisplayName(typeName) + "' has no constructor taking arguments");
+        }
+
+        if (ne.collectionInit.Length() > 0) {
+            return self.ResolveCollectionInit(ne, typeName, args, ctx);
+        }
+        return IrExpr.IrNew(new IrNew(typeName, args, self.t.ClassRef(typeName)));
+    }
+
+    /*
+     * ReportBadNew - The 'new' diagnostics, each naming what to write instead
+     */
+    void func ReportBadNew(NewExpr ne, String typeName, ResolveCtx ctx) {
+        let String shown = self.mangler.DisplayName(typeName);
+        let List[String] hints = new List[String]();
+
+        if (self.sym.IsClass(typeName)) {
+            self.diag.Error(Codes.NewOnNonClass(), ctx.file, ne.span, "'" + shown + "' is not in scope; import its module");
+            return;
+        }
+        if (PrimTypes.IsPrim(typeName)) {
+            self.diag.Error(Codes.NewOnNonClass(), ctx.file, ne.span, "'" + shown + "' is a primitive; use 'let', not 'new'");
+            return;
+        }
+        if (self.sym.IsUnion(typeName)) {
+            hints.Add("a union value is one of its variants; construct one by calling it, as '" + shown + ".Variant(...)'");
+            self.diag.Error(Codes.NewOnNonClass(), ctx.file, ne.span,
+                "'" + shown + "' is a union and cannot be instantiated with 'new'", hints);
+            return;
+        }
+        if (self.sym.IsEnum(typeName)) {
+            hints.Add("an enum value is one of its members; name one directly, as '" + shown + ".Member'");
+            self.diag.Error(Codes.NewOnNonClass(), ctx.file, ne.span,
+                "'" + shown + "' is an enum and cannot be instantiated with 'new'", hints);
+            return;
+        }
+
+        let String bare = typeName;
+        let bool generic = false;
+        match (ne.type) {
+            case NamedSpec(nn) { bare = nn.name; generic = nn.args.Length() > 0; }
+            default { }
+        }
+        if (self.ReportNotVisible("type", bare, ctx.file, ne.span)) { return; }
+        if (self.ReportWrongKind(Codes.NewOnNonClass(), generic ? "a generic type" : "a type",
+                                 bare, ctx.file, ne.span)) { return; }
+        self.diag.Error(Codes.NewOnNonClass(), ctx.file, ne.span, "'" + shown + "' is not a class");
+    }
+
+    /*
+     * ResolveCollectionInit - 'new C() { a, b }', which needs a one-argument Add
+     */
+    IrExpr func ResolveCollectionInit(NewExpr ne, String typeName, List[IrExpr] ctorArgs, ResolveCtx ctx) {
+        let IrType cls = self.t.ClassRef(typeName);
+        match (self.sym.LookupMethod(typeName, "Add")) {
+            case None {
+                self.diag.Error(Codes.UndefinedMethod(), ctx.file, ne.span,
+                    "'" + self.mangler.DisplayName(typeName) +
+                    "' has no 'Add' method for a collection initializer");
+                return IrExpr.IrNew(new IrNew(typeName, ctorArgs, cls));
+            }
+            case Some(add) {
+                match (add.sig) {
+                    case None {
+                        self.diag.Error(Codes.UndefinedMethod(), ctx.file, ne.span,
+                            "'" + self.mangler.DisplayName(typeName) +
+                            "' has no 'Add' method for a collection initializer");
+                        return IrExpr.IrNew(new IrNew(typeName, ctorArgs, cls));
+                    }
+                    case Some(g) {
+                        if (g.params.Length() != 1) {
+                            self.diag.Error(Codes.WrongArgCount(), ctx.file, ne.span,
+                                "'" + self.mangler.DisplayName(typeName) + ".Add' must take exactly " +
+                                "one argument to be used in a collection initializer");
+                            return IrExpr.IrNew(new IrNew(typeName, ctorArgs, cls));
+                        }
+                        let IrType elemType = self.ResolveTypeSpec(g.params.Get(0).type);
+                        let List[IrExpr] inits = new List[IrExpr]();
+                        let int i = 0;
+                        while (i < ne.collectionInit.Length()) {
+                            let IrExpr r = self.Coerce(self.ResolveExpr(ne.collectionInit.Get(i), ctx), elemType, ctx);
+                            self.CheckAssign(r, elemType,
+                                "a '" + self.mangler.DisplayName(typeName) + "' element", ctx,
+                                Codes.ArgTypeMismatch());
+                            self.ForbidNestedThrows(r, ctx, false);
+                            inits.Add(r);
+                            i = i + 1;
+                        }
+                        return IrExpr.IrNewInit(new IrNewInit(typeName, ctorArgs, add.cName, inits, cls));
+                    }
+                }
+            }
+        }
+    }
+
+    /*
+     * ResolveArrayLit - '[1, 2, 3]'. The element type is the FIRST element's. The rest must be
+     * assignable to it, which is what makes '[]' with no elements an error instead of a guess.
+     */
+    IrExpr func ResolveArrayLit(ArrayLitExpr al, ResolveCtx ctx) {
+        if (al.elems.Length() == 0) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, al.span, "empty array literal '[]' has no element type");
+            return IrExpr.IrArrayLit(new IrArrayLit(self.Arr(self.t.Int(), 0), new List[IrExpr]()));
+        }
+        let List[IrExpr] elems = new List[IrExpr]();
+        let int i = 0;
+        while (i < al.elems.Length()) { elems.Add(self.ResolveExpr(al.elems.Get(i), ctx)); i = i + 1; }
+
+        let IrType elemType = Exprs2.TypeOf(elems.Get(0));
+        let int j = 1;
+        while (j < elems.Length()) {
+            elems.Set(j, self.Coerce(elems.Get(j), elemType, ctx));
+            self.CheckAssign(elems.Get(j), elemType, "an array element", ctx, Codes.TypeMismatch());
+            j = j + 1;
+        }
+        return IrExpr.IrArrayLit(new IrArrayLit(self.Arr(elemType, elems.Length()), elems));
+    }
+
+    /*
+     * ResolveGenericTypeRef - Settles a 'Name[Args]' the parser could not.
+     */
+    IrExpr func ResolveGenericTypeRef(GenericTypeRefExpr g, ResolveCtx ctx) {
+        let bool isTemplate = self.mangler.IsGenericTemplate(g.name);
+        let bool namesType = isTemplate || self.sym.IsUnion(Exprs.Mangled(g)) || self.sym.IsClass(Exprs.Mangled(g));
+
+        match (g.indexForm) {
+            case Some(ixf) {
+                if (!namesType || IsSome(ctx.locals.Lookup(g.name))) {
+                    return self.ResolveIndex(new IndexExpr(Expr.IdentExpr(new IdentExpr(g.name, g.span)), ixf, g.span), ctx);
+                }
+            }
+            case None { }
+        }
+
+        if (isTemplate) {
+            let String written = Exprs.Written(g, self.mangler);
+            let List[String] hints = new List[String]();
+            hints.Add("to build one of its variants, call it: '" + written + ".SomeVariant(...)'");
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, g.span, "'" + written + "' is a type, not a value", hints);
+        } else if (self.sym.IsUnion(g.name) || self.sym.IsClass(g.name) || self.sym.IsEnum(g.name)) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, g.span, "'" + g.name + "' is not generic, so it takes no type arguments");
+        } else {
+            self.diag.Error(Codes.UndefinedType(), ctx.file, g.span, "unknown generic type '" + g.name + "'");
+        }
+        return self.Poison(g.span);
+    }
+
+    /*
+     * VariantIndex - The position of a named variant in a union, or -1
+     */
+    int func VariantIndex(List[UnionVariant] variants, String name) {
+        let int i = 0;
+        while (i < variants.Length()) {
+            if (variants.Get(i).name == name) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    /*
+     * ResolveUnionConstruct - 'U.Variant(args)' against a known union
+     */
+    IrExpr func ResolveUnionConstruct(String unionName, String variant, List[IrExpr] args, ResolveCtx ctx, TextSpan span) {
+        let IrType ut = self.t.UnionType(unionName);
+        match (self.sym.UnionDef(unionName)) {
+            case None { return IrExpr.IrUnionConstruct(new IrUnionConstruct(ut, 0, args)); }
+            case Some(variants) {
+                let int idx = self.VariantIndex(variants, variant);
+                if (idx < 0) {
+                    self.diag.Error(Codes.UndefinedVariable(), ctx.file, span,
+                        "union '" + unionName + "' has no variant '" + variant + "'");
+                    return IrExpr.IrUnionConstruct(new IrUnionConstruct(ut, 0, args));
+                }
+                let List[Param] payload = variants.Get(idx).variantFields;
+                if (payload.Length() != args.Length()) {
+                    self.diag.Error(Codes.WrongArgCount(), ctx.file, span,
+                        "'" + unionName + "." + variant + "' expects " +
+                        Int.ToString(payload.Length()) + " argument(s), got " +
+                        Int.ToString(args.Length()));
+                }
+                let int i = 0;
+                while (i < args.Length() && i < payload.Length()) {
+                    let IrType ft = self.ResolveTypeSpec(payload.Get(i).type);
+                    args.Set(i, self.Coerce(args.Get(i), ft, ctx));
+                    if (!self.Assignable(args.Get(i), ft)) {
+                        self.diag.Error(Codes.ArgTypeMismatch(), ctx.file,
+                            Exprs2.SpanOf(args.Get(i)),
+                            "argument " + Int.ToString(i + 1) + " ('" +
+                            self.Describe(Exprs2.TypeOf(args.Get(i))) +
+                            "') is not assignable to '" + self.Describe(ft) + "'");
+                    }
+                    i = i + 1;
+                }
+                return IrExpr.IrUnionConstruct(new IrUnionConstruct(ut, idx, args));
+            }
+        }
+    }
+
+    /*
+     * ResolveCall - Every call shape the language has, in the order they are tried.
+     */
+    IrExpr func ResolveCall(CallExpr ce, ResolveCtx ctx) {
+        let ResolveCtx argCtx = (ctx.catchWrapped || IsSome(ctx.expected)) ? ctx.NoCatchWrap() : ctx;
+        let List[IrExpr] args = new List[IrExpr]();
+        let int i = 0;
+        while (i < ce.args.Length()) {
+            let Expr a = ce.args.Get(i);
+            match (a) {
+                case RefArgExpr(ra) { args.Add(self.ResolveExpr(ra.target, argCtx)); }
+                default { args.Add(self.ResolveExpr(a, argCtx)); }
+            }
+            i = i + 1;
+        }
+
+        match (ce.callee) {
+            case MemberAccessExpr(ma) { return self.ResolveMemberCall(ce, ma, args, ctx); }
+            case IdentExpr(id) { return self.ResolveBareCall(ce, id, args, ctx); }
+            default { }
+        }
+
+        // Anything else must evaluate to a function pointer
+        let IrExpr calleeExpr = self.ResolveExpr(ce.callee, ctx);
+        match (Exprs2.TypeOf(calleeExpr)) {
+            case IrFuncPtrType(gfp) {
+                return self.ResolveIndirectCallArgs(calleeExpr, gfp, args, ctx, ce.span, ce.args);
+            }
+            default { }
+        }
+        if (Types.IsError(Exprs2.TypeOf(calleeExpr))) { return self.Poison(ce.span); }
+        self.diag.Error(Codes.TypeMismatch(), ctx.file, ce.span, "callee expression is not callable");
+        return IrExpr.IrLitInt(new IrLitInt(0L, self.t.Int(), Optional[String].None()));
+    }
+
+    /*
+     * ResolveMemberCall - 'x.M(...)', where x may be a value, a type name, a generic instance, or
+     * an imported file's basename
+     */
+    IrExpr func ResolveMemberCall(CallExpr ce, MemberAccessExpr ma, List[IrExpr] args, ResolveCtx ctx) {
+        match (ma.object) {
+            case GenericTypeRefExpr(gt) {
+                if (self.mangler.IsGenericTemplate(gt.name) &&
+                    (IsNone(gt.indexForm) || IsNone(ctx.locals.Lookup(gt.name)))) {
+                    if (self.sym.IsUnion(Exprs.Mangled(gt))) {
+                        return self.ResolveUnionConstruct(Exprs.Mangled(gt), ma.member, args, ctx, ce.span);
+                    }
+                    if (self.ClassInScope(Exprs.Mangled(gt))) {
+                        let MemberAccessExpr flat = new MemberAccessExpr(
+                            Expr.IdentExpr(new IdentExpr(Exprs.Mangled(gt), gt.span)), ma.member, ma.span);
+                        return self.ResolveMemberCall(ce, flat, args, ctx);
+                    }
+                    self.diag.Error(Codes.UndefinedType(), ctx.file, gt.span,
+                        "'" + Exprs.Written(gt, self.mangler) + "' names no union or class, so it has no '" +
+                        ma.member + "'");
+                    return self.Poison(gt.span);
+                }
+            }
+            default { }
+        }
+
+        let String objName = "";
+        match (ma.object) { case IdentExpr(oid) { objName = oid.name; } default { } }
+        let bool nameIsFree = objName.Length() > 0 && IsNone(ctx.locals.Lookup(objName));
+
+        if (nameIsFree && self.sym.IsUnion(objName)) {
+            return self.ResolveUnionConstruct(objName, ma.member, args, ctx, ce.span);
+        }
+        if (nameIsFree) {
+            match (self.ResolveGenericUnionConstruct(objName, ma.member, args, ctx, ce.span)) {
+                case Some(gu) { return gu; }
+                case None { }
+            }
+        }
+
+        if (nameIsFree && self.ClassInScope(objName)) {
+            return self.ResolveStaticCall(ce, ma, objName, args, ctx);
+        }
+
+        if (nameIsFree && !self.ClassInScope(objName)) {
+            match (self.TryResolveFileNamespacedCall(objName, ma.member, args, ctx, ce)) {
+                case Some(nsCall) { return nsCall; }
+                case None { }
+            }
+        }
+
+        // An ordinary instance call
+        let IrExpr recv = self.ResolveExpr(ma.object, ctx);
+        let String cls = self.ClassNameOf(Exprs2.TypeOf(recv));
+        if (cls.Length() > 0) { return self.ResolveInstanceCall(ce, ma, cls, recv, args, ctx); }
+
+        if (Types.IsError(Exprs2.TypeOf(recv))) { return self.Poison(ce.span); }
+        self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+            "cannot call '" + ma.member + "' on '" + self.Describe(Exprs2.TypeOf(recv)) + "'");
+        return IrExpr.IrInstanceCall(new IrInstanceCall(recv,
+            self.mangler.FreeFunc(ma.member, new List[Param](), false, false, false),
+            self.t.Error(), args));
+    }
+
+    /*
+     * ResolveStaticCall - 'Type.M(...)' where Type is a class or module in scope
+     */
+    IrExpr func ResolveStaticCall(CallExpr ce, MemberAccessExpr ma, String objName,
+                                  List[IrExpr] args, ResolveCtx ctx) {
+        let String display = self.mangler.DisplayName(objName) + "." + ma.member;
+
+        match (self.methodTemplates.Find(MemberKey(objName, ma.member))) {
+            case Some(mtmpl) {
+                let bool tIsStatic = self.MethodIsStatic(objName, ma.member, true);
+                if (!tIsStatic) {
+                    self.diag.Error(Codes.StaticOnInstance(), ctx.file, ce.span,
+                        "'" + display + "' is an instance method; call it on a value");
+                }
+                self.CheckMemberAccess(objName, ma.member, ctx, ce.span);
+                return self.ResolveGenericMethodCall(mtmpl, objName, tIsStatic, args, ctx, ce.span, Optional[IrExpr].None(), ce.args);
+            }
+            case None { }
+        }
+
+        let Optional[Symbol] msym = self.sym.LookupMethod(objName, ma.member);
+        match (msym) {
+            case None {
+                if (!self.IsOpaqueStruct(objName)) {
+                    self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+                        "'" + self.mangler.DisplayName(objName) + "' has no method '" + ma.member + "'",
+                        Suggest.Hints(ma.member, self.sym.MethodNames(objName)));
+                    return self.Poison(ce.span);
+                }
+            }
+            case Some(m) {
+                match (m.sig) {
+                    case Some(g) {
+                        if (!g.isStatic) {
+                            self.diag.Error(Codes.StaticOnInstance(), ctx.file, ce.span,
+                                "'" + display + "' is an instance method; call it on a value");
+                        }
+                    }
+                    case None { }
+                }
+            }
+        }
+        self.CheckMemberAccess(objName, ma.member, ctx, ce.span);
+        return self.BuildCall(self.sym.MethodOverloads(objName, ma.member), msym, args, display,
+            self.mangler.Method(objName, ma.member, new List[Param](), false),
+            Optional[IrExpr].None(), ctx, ce);
+    }
+
+    /*
+     * ResolveInstanceCall - 'value.M(...)' against the class the receiver's type names
+     */
+    IrExpr func ResolveInstanceCall(CallExpr ce, MemberAccessExpr ma, String cls, IrExpr recv, List[IrExpr] args, ResolveCtx ctx) {
+        let String display = self.mangler.DisplayName(cls) + "." + ma.member;
+
+        match (self.methodTemplates.Find(MemberKey(cls, ma.member))) {
+            case Some(imtmpl) {
+                let bool iIsStatic = self.MethodIsStatic(cls, ma.member, false);
+                if (iIsStatic) {
+                    self.diag.Error(Codes.InstanceOnStatic(), ctx.file, ce.span,
+                        "'" + display + "' is static; call it as '" + display + "(...)'");
+                }
+                self.CheckMemberAccess(cls, ma.member, ctx, ce.span);
+                return self.ResolveGenericMethodCall(imtmpl, cls, iIsStatic, args, ctx, ce.span, Optional.Some(recv), ce.args);
+            }
+            case None { }
+        }
+
+        let Optional[Symbol] msym = self.sym.LookupMethod(cls, ma.member);
+        match (msym) {
+            case None {
+                match (self.sym.FieldType(cls, ma.member)) {
+                    case Some(cbt) {
+                        match (self.ResolveTypeSpec(cbt)) {
+                            case IrFuncPtrType(cbfp) {
+                                self.CheckMemberAccess(cls, ma.member, ctx, ce.span);
+                                let IrExpr load = IrExpr.IrFieldLoad(new IrFieldLoad(recv, ma.member, self.ResolveTypeSpec(cbt)));
+                                return self.ResolveIndirectCallArgs(load, cbfp, args, ctx, ce.span, ce.args);
+                            }
+                            default { }
+                        }
+                    }
+                    case None { }
+                }
+                if (!self.IsOpaqueStruct(cls)) {
+                    self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+                        "'" + self.mangler.DisplayName(cls) + "' has no method '" + ma.member + "'",
+                        Suggest.Hints(ma.member, self.sym.MethodNames(cls)));
+                    return self.Poison(ce.span);
+                }
+            }
+            case Some(m) {
+                match (m.sig) {
+                    case Some(g) {
+                        if (g.isStatic) {
+                            self.diag.Error(Codes.InstanceOnStatic(), ctx.file, ce.span,
+                                "'" + display + "' is static; call it as '" + display + "(...)'");
+                        }
+                    }
+                    case None { }
+                }
+            }
+        }
+        self.CheckMemberAccess(cls, ma.member, ctx, ce.span);
+        return self.BuildCall(self.sym.MethodOverloads(cls, ma.member), msym, args, display,
+            self.mangler.Method(cls, ma.member, new List[Param](), false),
+            Optional.Some(recv), ctx, ce);
+    }
+
+    /*
+     * MethodIsStatic - Whether a method is static, falling back for a template the table has not
+     * registered a signature for
+     */
+    bool func MethodIsStatic(String cls, String name, bool fallback) {
+        match (self.sym.LookupMethod(cls, name)) {
+            case Some(m) {
+                match (m.sig) { case Some(g) { return g.isStatic; } case None { return fallback; } }
+            }
+            case None { return fallback; }
+        }
+    }
+
+    /*
+     * ResolveBareCall - 'f(...)' with no receiver
+     */
+    IrExpr func ResolveBareCall(CallExpr ce, IdentExpr id, List[IrExpr] args, ResolveCtx ctx) {
+        match (ctx.locals.Lookup(id.name)) {
+            case Some(lt) {
+                match (lt) {
+                    case IrFuncPtrType(localFp) {
+                        let IrExpr v = IrExpr.IrVar(new IrVar(id.name, lt, ctx.locals.IsRef(id.name)));
+                        return self.ResolveIndirectCallArgs(v, localFp, args, ctx, ce.span, ce.args);
+                    }
+                    default { }
+                }
+            }
+            case None { }
+        }
+
+        match (self.processState.Find(id.name)) {
+            case Some(calleeState) {
+                match (Exprs2.TypeOf(calleeState)) {
+                    case IrFuncPtrType(stateFp) {
+                        self.ReportPendingProcessState(id.name, ctx, ce.span);
+                        return self.ResolveIndirectCallArgs(calleeState, stateFp, args, ctx, ce.span, ce.args);
+                    }
+                    default { }
+                }
+            }
+            case None { }
+        }
+
+        match (self.TryResolveArcIntrinsic(id.name, args, ctx, ce.span)) {
+            case Some(arc) { return arc; }
+            case None { }
+        }
+
+        let List[String] colliding = new List[String]();
+        match (self.ResolveFuncTemplate(id.name, ctx.file, colliding)) {
+            case Some(tmpl) { return self.ResolveTemplateCall(ce, id, args, ctx, tmpl, colliding); }
+            case None { }
+        }
+
+        match (self.sym.LookupPrivateFunc(ctx.file, id.name)) {
+            case Some(pfsym) {
+                return self.BuildCall(self.sym.PrivateFuncOverloads(ctx.file, id.name),
+                    Optional.Some(pfsym), args, id.name,
+                    self.mangler.PrivateFreeFunc(Mangle.FileToken(ctx.file), id.name, new List[Param](), false),
+                    Optional[IrExpr].None(), ctx, ce);
+            }
+            case None { }
+        }
+
+        let Optional[Symbol] fsym = self.LookupFreeFuncVisible(id.name);
+        if (self.FuncInScope(fsym)) {
+            match (fsym) {
+                case Some(f) {
+                    match (f.sig) {
+                        case Some(g) {
+                            if (g.isEntry) {
+                                self.diag.Error(Codes.CallToEntry(), ctx.file, ce.span,
+                                    "'" + id.name + "' is an entry point and cannot be called directly");
+                            }
+                        }
+                        case None { }
+                    }
+                    return self.BuildCall(self.sym.FuncOverloads(id.name), fsym, args, id.name,
+                        self.mangler.FreeFunc(id.name, new List[Param](), false, false, false),
+                        Optional[IrExpr].None(), ctx, ce);
+                }
+                case None { }
+            }
+        }
+
+        if (ctx.curClass.Length() > 0) {
+            match (self.ResolveSiblingCall(ce, id, args, ctx)) {
+                case Some(r) { return r; }
+                case None { }
+            }
+        }
+
+        return self.ReportUncallable(ce, id, args, ctx);
+    }
+
+    /*
+     * ResolveSiblingCall - A method of the enclosing class called without a receiver. An instance
+     * method needs one, and the error says exactly what to write.
+     */
+    Optional[IrExpr] func ResolveSiblingCall(CallExpr ce, IdentExpr id, List[IrExpr] args, ResolveCtx ctx) {
+        let String cls = ctx.curClass;
+        let String display = self.mangler.DisplayName(cls) + "." + id.name;
+
+        match (self.methodTemplates.Find(MemberKey(cls, id.name))) {
+            case Some(smtmpl) {
+                let bool sIsStatic = self.MethodIsStatic(cls, id.name, true);
+                if (!sIsStatic) {
+                    self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+                        "'" + id.name + "' is an instance method; call it as 'self." + id.name + "(...)'");
+                    let IrExpr slf = IrExpr.IrSelfExpr(new IrSelfExpr(cls, self.t.ClassRef(cls)));
+                    return Optional.Some(self.ResolveGenericMethodCall(smtmpl, cls, false, args, ctx,
+                        ce.span, Optional.Some(slf), ce.args));
+                }
+                return Optional.Some(self.ResolveGenericMethodCall(smtmpl, cls, true, args, ctx,
+                    ce.span, Optional[IrExpr].None(), ce.args));
+            }
+            case None { }
+        }
+
+        match (self.sym.LookupMethod(cls, id.name)) {
+            case None { return Optional[IrExpr].None(); }
+            case Some(msym) {
+                let bool isStatic = false;
+                match (msym.sig) { case Some(g) { isStatic = g.isStatic; } case None { } }
+
+                if (!isStatic) {
+                    let Optional[Symbol] ichosen = self.ChooseOverload(
+                        self.sym.MethodOverloads(cls, id.name), Optional.Some(msym), args,
+                        display, ctx, ce.span);
+                    self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+                        "'" + id.name + "' is an instance method; call it as 'self." + id.name + "(...)'");
+                    self.CoerceArgs(args, self.SigOf(ichosen), ctx, ce.args);
+                    let String cn = self.mangler.Method(cls, id.name, new List[Param](), false);
+                    let IrType ret = self.t.Void();
+                    match (ichosen) {
+                        case Some(c) { cn = c.cName; ret = self.ResolveType(c.type); }
+                        case None { }
+                    }
+                    let IrExpr slf = IrExpr.IrSelfExpr(new IrSelfExpr(cls, self.t.ClassRef(cls)));
+                    return Optional.Some(IrExpr.IrInstanceCall(new IrInstanceCall(slf, cn, ret, args)));
+                }
+                return Optional.Some(self.BuildCall(self.sym.MethodOverloads(cls, id.name),
+                    Optional.Some(msym), args, display,
+                    self.mangler.Method(cls, id.name, new List[Param](), false),
+                    Optional[IrExpr].None(), ctx, ce));
+            }
+        }
+    }
+
+    /*
+     * ReportUncallable - The end of the bare-call chain: nothing callable answers to this name,
+     * and the message says which of the several reasons applies
+     */
+    IrExpr func ReportUncallable(CallExpr ce, IdentExpr id, List[IrExpr] args, ResolveCtx ctx) {
+        let String fallback = self.mangler.FreeFunc(id.name, new List[Param](), false, false, false);
+
+        match (ctx.locals.Lookup(id.name)) {
+            case Some(shadowing) {
+                let List[String] hints = new List[String]();
+                hints.Add("only a function, or a variable of function-pointer type, can be called");
+                hints.Add("a callable variable is declared as 'let func(<params>) -> <ret> " + id.name + " = ...;'");
+                self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+                    "'" + id.name + "' is a '" + self.Describe(shadowing) + "', which cannot be called",
+                    hints);
+                return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Error(), args));
+            }
+            case None { }
+        }
+
+        match (self.processState.Find(id.name)) {
+            case Some(stateVar) {
+                let List[String] hints = new List[String]();
+                hints.Add("only a function, or a variable of function-pointer type, can be called");
+                self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span,
+                    "process variable '" + self.LastSegment(self.mangler.DisplayName(id.name)) +
+                    "' is a '" + self.Describe(Exprs2.TypeOf(stateVar)) + "', which cannot be called",
+                    hints);
+                return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Error(), args));
+            }
+            case None { }
+        }
+
+        if (IsSome(self.sym.LookupFreeFunc(id.name))) {
+            self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span, "'" + id.name + "' is not in scope; import its module");
+        } else if (!self.ReportNotVisible("function", id.name, ctx.file, ce.span) &&
+                   !self.ReportWrongKind(Codes.UndefinedMethod(), "a function", id.name, ctx.file, ce.span)) {
+            self.diag.Error(Codes.UndefinedMethod(), ctx.file, ce.span, "call to undefined function '" + id.name + "'");
+        }
+        return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Error(), args));
+    }
+
+    /*
+     * LastSegment - The part of a dotted name after the final dot
+     */
+    String func LastSegment(String s) {
+        let int dot = s.LastIndexOf(".");
+        return dot < 0 ? s : s.Substring(dot + 1, s.Length() - dot - 1);
+    }
+
+    /*
+     * ResolveIndirectCallArgs - A call through a function pointer, checked against the signature
+     * the pointer's type carries.
+     */
+    IrExpr func ResolveIndirectCallArgs(IrExpr target, IrFuncPtrType fpt, List[IrExpr] args, ResolveCtx ctx, TextSpan span, List[Expr] astArgs) {
+        if (args.Length() != fpt.params.Length()) {
+            self.diag.Error(Codes.WrongArgCount(), ctx.file, span,
+                "function pointer expects " + Int.ToString(fpt.params.Length()) +
+                " argument(s), got " + Int.ToString(args.Length()));
+        }
+        let int i = 0;
+        while (i < args.Length() && i < fpt.params.Length()) {
+            let IrType pt = fpt.params.Get(i);
+            args.Set(i, self.Coerce(args.Get(i), pt, ctx));
+            self.CheckAssign(args.Get(i), pt, "argument " + Int.ToString(i + 1), ctx, Codes.ArgTypeMismatch());
+            if (i < astArgs.Length()) {
+                match (astArgs.Get(i)) {
+                    case RefArgExpr(x) {
+                        self.diag.Error(Codes.RefArgMismatch(), ctx.file, Exprs.Span(astArgs.Get(i)),
+                            "indirect call through a function pointer does not support 'ref' arguments");
+                    }
+                    default { }
+                }
+            }
+            i = i + 1;
+        }
+        return IrExpr.IrIndirectCall(new IrIndirectCall(target, fpt.ret, args));
+    }
+
+    /*
+     * ReportPendingProcessState - Reports a read of a process variable whose initialiser has not run yet. 
+     */
+    void func ReportPendingProcessState(String qualified, ResolveCtx ctx, TextSpan span) {
+        match (self.processStatePending.Find(qualified)) {
+            case None { }
+            case Some(written) {
+                let bool itself = qualified == self.processStateCurrent;
+                let List[String] hints = new List[String]();
+                if (itself) {
+                    hints.Add("it holds nothing yet: the read happens as part of the store that " + "gives it a value");
+                    hints.Add("give it a value that does not depend on itself");
+                } else {
+                    hints.Add("a process's variables are initialised in declaration order, so only " +
+                              "the ones declared above this line have a value yet");
+                    hints.Add("move the declaration of '" + written + "' above the one that reads it");
+                }
+                self.diag.Error(Codes.UseBeforeAssignment(), ctx.file, span,
+                    itself
+                        ? "process variable '" + written + "' is read by its own initialiser"
+                        : "process variable '" + written + "' is read before it is initialised",
+                    hints);
+            }
+        }
+    }
+
+    /*
+     * TryResolveArcIntrinsic - Recognises a bare call to the retain/release intrinsics.
+     */
+    Optional[IrExpr] func TryResolveArcIntrinsic(String name, List[IrExpr] args, ResolveCtx ctx, TextSpan span) {
+        let Optional[Symbol] fsym = self.LookupFreeFuncVisible(name);
+        if (!self.FuncInScope(fsym)) { return Optional[IrExpr].None(); }
+        match (fsym) {
+            case None { return Optional[IrExpr].None(); }
+            case Some(f) {
+                let bool isRetain = self.IntrinsicIs(Roles.Retain(), f.cName);
+                let bool isRelease = self.IntrinsicIs(Roles.Release(), f.cName);
+                if (!isRetain && !isRelease) { return Optional[IrExpr].None(); }
+
+                if (!ctx.inUnsafe) {
+                    self.diag.Error(Codes.UnsafeRequired(), ctx.file, span, "'" + name + "' requires an 'unsafe' block");
+                }
+                if (args.Length() != 1) {
+                    self.diag.Error(Codes.WrongArgCount(), ctx.file, span,
+                        "'" + name + "' expects 1 argument, got " + Int.ToString(args.Length()));
+                    return Optional.Some(IrExpr.IrLitInt(new IrLitInt(0L, self.t.Int(), Optional[String].None())));
+                }
+
+                let IrExpr a = args.Get(0);
+                let IrType at = Exprs2.TypeOf(a);
+                if (!self.IsManagedRef(at)) {
+                    if (isRetain) { return Optional.Some(a); }
+                    return Optional.Some(IrExpr.IrCast(new IrCast(self.t.Void(), a)));
+                }
+
+                let String cname = f.cName;
+                match (at) {
+                    case IrUnionType(ut) {
+                        cname = isRetain ? self.mangler.UnionRetain(ut.name) : self.mangler.UnionRelease(ut.name);
+                    }
+                    default { }
+                }
+                return Optional.Some(IrExpr.IrStaticCall(new IrStaticCall(cname, isRetain ? at : self.t.Void(), self.OneArg(a))));
+            }
+        }
+    }
+
+    /*
+     * IntrinsicIs - True when a role is bound to exactly this C name
+     */
+    bool func IntrinsicIs(String role, String cName) {
+        match (self.sym.IntrinsicOrNull(role)) {
+            case Some(n) { return n == cName; }
+            case None { return false; }
+        }
+    }
+
+    /*
+     * WarnOnUnionComparison - The two ways a union comparison can mean something other than "these
+     * hold the same value".
+     */
+    void func WarnOnUnionComparison(String unionName, ResolveCtx ctx, TextSpan span) {
+        let List[String] identity = new List[String]();
+        let List[String] imprecise = new List[String]();
+        self.CollectComparisonHazards(unionName, "", new StringSet(), identity, imprecise);
+
+        if (identity.Length() > 0) {
+            let List[String] hints = new List[String]();
+            hints.Add("two separately built payloads will differ even when they hold the same data");
+            hints.Add("declare an '==' operator on the payload class to compare it by value");
+            self.diag.Warn(Codes.IdentityPayloadComparison(), ctx.file, span,
+                "comparing '" + unionName + "' compares " + self.DescribeFields(identity) +
+                " by identity, not by value", hints);
+        }
+        if (imprecise.Length() > 0) {
+            let List[String] hints = new List[String]();
+            hints.Add("values produced by different arithmetic rarely compare equal; compare with " + "a tolerance instead");
+            self.diag.Warn(Codes.ImprecisePayloadComparison(), ctx.file, span,
+                "comparing '" + unionName + "' compares " + self.DescribeFields(imprecise) +
+                " with floating-point '=='", hints);
+        }
+    }
+
+    /*
+     * DescribeFields - A field list for the union-comparison warnings, capped at three so a wide
+     * union doesn't print a paragraph
+     */
+    String func DescribeFields(List[String] names) {
+        if (names.Length() == 1) { return "variant field " + names.Get(0); }
+        let List[String] head = new List[String]();
+        let int i = 0;
+        while (i < names.Length() && i < 3) { head.Add(names.Get(i)); i = i + 1; }
+        let String s = "variant fields " + String.Join(head, ", ");
+        if (names.Length() > 3) {
+            s = s + " and " + Int.ToString(names.Length() - 3) + " more";
+        }
+        return s;
+    }
+
+    /*
+     * CollectComparisonHazards - The fields whose generated comparison is by identity or by
+     * floating point, through nested unions and arrays.
+     */
+    void func CollectComparisonHazards(String unionName, String qualifier, StringSet visiting, List[String] identity, List[String] imprecise) {
+        if (!visiting.AddNew(unionName)) { return; }
+        match (self.sym.UnionDef(unionName)) {
+            case None { visiting.Remove(unionName); return; }
+            case Some(variants) {
+                let int i = 0;
+                while (i < variants.Length()) {
+                    let UnionVariant v = variants.Get(i);
+                    let int j = 0;
+                    while (j < v.variantFields.Length()) {
+                        let Param f = v.variantFields.Get(j);
+                        self.InspectHazard(self.ResolveTypeSpec(f.type),
+                            "'" + qualifier + v.name + "." + f.name + "'",
+                            qualifier, visiting, identity, imprecise);
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        visiting.Remove(unionName);
+    }
+
+    /*
+     * InspectHazard - One field's type, for CollectComparisonHazards
+     */
+    void func InspectHazard(IrType ty, String label, String qualifier, StringSet visiting, List[String] identity, List[String] imprecise) {
+        match (ty) {
+            case IrArrayType(a) {
+                self.InspectHazard(a.elem, label, qualifier, visiting, identity, imprecise);
+            }
+            case IrUnionType(nested) {
+                self.CollectComparisonHazards(nested.name, qualifier + nested.name + ".", visiting, identity, imprecise);
+            }
+            case IrClassRef(cr) {
+                if (!self.sym.IsClass(cr.className) || self.sym.modules.Has(cr.className)) { return; }
+                if (IsSome(self.sym.LookupOperator(cr.className, "==", 1))) { return; }
+                if (IsSome(self.mangler.TryGetGenericInstance(cr.className))) { return; }
+                identity.Add(label + " (" + self.mangler.DisplayName(cr.className) + ")");
+            }
+            case IrPrimType(p) {
+                if (PrimTypes.IsFloat(p.cName)) { imprecise.Add(label + " (" + p.cName + ")"); }
+            }
+            default { }
+        }
+    }
+
+    /*
+     * ResolveCatchCall - 'f() catch { ... }'. The handler runs in a context where 'assign' is
+     * legal and must supply the call's success type.
+     */
+    IrExpr func ResolveCatchCall(CatchCallExpr cce, ResolveCtx ctx) {
+        let IrExpr call = self.ResolveExpr(cce.call, ctx.WithCatchWrapped());
+
+        let IrType inner = self.t.Void();
+        match (Exprs2.TypeOf(call)) {
+            case IrResultType(rt) { inner = rt.inner; }
+            default {
+                let List[String] hints = new List[String]();
+                hints.Add("remove the catch block");
+                self.diag.Error(Codes.ThrowsOutsideTry(), ctx.file, cce.span,
+                    "this call cannot fail, so it has nothing to catch", hints);
+            }
+        }
+        let IrType outerRet = self.t.Void();
+        match (ctx.retType) { case Some(r) { outerRet = r; } case None { } }
+
+        let ResolveCtx hctx = ctx.WithCatchHandler(inner).PushScope(false);
+        let IrBlock handler = self.ResolveBlock(cce.handler, hctx, outerRet);
+        return IrExpr.IrCatchCall(new IrCatchCall(call, handler, inner));
+    }
+
+    /*
+     * ResolveFuncTemplate - The generic free-function template a bare call resolves to.
+     */
+    Optional[FuncTemplate] func ResolveFuncTemplate(String name, String ctxFile, List[String] collidingFiles) {
+        match (self.funcTemplates.Find(name)) {
+            case None { return Optional[FuncTemplate].None(); }
+            case Some(bucket) {
+                if (bucket.Length() == 0) { return Optional[FuncTemplate].None(); }
+
+                let int i = 0;
+                while (i < bucket.Length()) {
+                    let FuncTemplate e = bucket.Get(i);
+                    if (e.isPrivate && e.file == ctxFile) { return Optional.Some(e); }
+                    i = i + 1;
+                }
+
+                let List[FuncTemplate] publicInScope = new List[FuncTemplate]();
+                let StringSet files = new StringSet();
+                let int j = 0;
+                while (j < bucket.Length()) {
+                    let FuncTemplate e = bucket.Get(j);
+                    if (!e.isPrivate && self.scope.Has(e.file)) {
+                        publicInScope.Add(e);
+                        if (files.AddNew(e.file)) { collidingFiles.Add(e.file); }
+                    }
+                    j = j + 1;
+                }
+                if (publicInScope.Length() == 0) {
+                    collidingFiles.Clear();
+                    return Optional[FuncTemplate].None();
+                }
+                if (collidingFiles.Length() <= 1) { collidingFiles.Clear(); }
+                return Optional.Some(publicInScope.Get(0));
+            }
+        }
+    }
+
+    /*
+     * ResolveTemplateCall - A bare call that reached a generic template.
+     */
+    IrExpr func ResolveTemplateCall(CallExpr ce, IdentExpr id, List[IrExpr] args, ResolveCtx ctx, FuncTemplate tmpl, List[String] collidingFiles) {
+        let String fallback = self.mangler.FreeFunc(id.name, new List[Param](), false, false, false);
+
+        if (collidingFiles.Length() > 1) {
+            let List[String] bases = new List[String]();
+            let int i = 0;
+            while (i < collidingFiles.Length()) {
+                bases.Add(FileStem(collidingFiles.Get(i)));
+                i = i + 1;
+            }
+            self.diag.Error(Codes.AmbiguousCall(), ctx.file, ce.span,
+                "'" + id.name + "' is ambiguous: a public generic function named '" + id.name +
+                "' is declared in more than one imported file (" + String.Join(bases, ", ") +
+                "); qualify with '<FileName>." + id.name + "(...)'");
+            return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Void(), args));
+        }
+
+        let Optional[Symbol] otherPf = self.sym.LookupPrivateFunc(ctx.file, id.name);
+        let Optional[Symbol] otherFsym = self.LookupFreeFuncVisible(id.name);
+        let bool otherFsymInScope = self.FuncInScope(otherFsym);
+        let bool hasMethodCandidate = ctx.curClass.Length() > 0 &&
+            (IsSome(self.sym.LookupMethod(ctx.curClass, id.name)) ||
+             self.methodTemplates.Has(MemberKey(ctx.curClass, id.name)));
+
+        if (IsSome(otherPf) || otherFsymInScope || hasMethodCandidate) {
+            let String otherDesc = "";
+            if (IsSome(otherPf)) {
+                otherDesc = "a private free function in '" + FileStem(ctx.file) + "'";
+            } else if (otherFsymInScope) {
+                let String mod = "";
+                match (otherFsym) { case Some(f) { mod = f.declFile; } case None { } }
+                otherDesc = "a free function in '" + FileStem(mod) + "'";
+            } else {
+                otherDesc = "a method of '" + self.mangler.DisplayName(ctx.curClass) + "'";
+            }
+            let String extra = hasMethodCandidate
+                ? ", 'self." + id.name + "(...)', or '" + self.mangler.DisplayName(ctx.curClass) +
+                  "." + id.name + "(...)' as appropriate"
+                : "";
+            self.diag.Error(Codes.AmbiguousCall(), ctx.file, ce.span,
+                "'" + id.name + "' is ambiguous between the generic function declared in '" +
+                FileStem(tmpl.file) + "' and " + otherDesc + "; qualify with '" +
+                FileStem(tmpl.file) + "." + id.name + "(...)'" + extra);
+            return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Void(), args));
+        }
+
+        return self.ResolveGenericCall(tmpl, args, ctx, ce.span, ce.args);
+    }
+
+    /*
+     * TryResolveFileNamespacedCall - 'file.name(...)' where 'file' is an in-scope file's basename.
+     */
+    Optional[IrExpr] func TryResolveFileNamespacedCall(String ns, String name, List[IrExpr] args, ResolveCtx ctx, CallExpr ce) {
+        match (self.funcTemplates.Find(name)) {
+            case Some(bucket) {
+                let int i = 0;
+                while (i < bucket.Length()) {
+                    let FuncTemplate e = bucket.Get(i);
+                    if (FileStem(e.file) == ns &&
+                        (e.file == ctx.file || (!e.isPrivate && self.scope.Has(e.file)))) {
+                        return Optional.Some(self.ResolveGenericCall(e, args, ctx, ce.span, ce.args));
+                    }
+                    i = i + 1;
+                }
+            }
+            case None { }
+        }
+
+        match (self.sym.LookupPrivateFunc(ctx.file, name)) {
+            case Some(priv) {
+                if (FileStem(ctx.file) == ns) {
+                    return Optional.Some(self.BuildCall(
+                        self.sym.PrivateFuncOverloads(ctx.file, name), Optional.Some(priv), args,
+                        name, self.mangler.PrivateFreeFunc(Mangle.FileToken(ctx.file), name, new List[Param](), false),
+                        Optional[IrExpr].None(), ctx, ce));
+                }
+            }
+            case None { }
+        }
+
+        let Optional[Symbol] fsym = self.LookupFreeFuncVisible(name);
+        match (fsym) {
+            case Some(f) {
+                if (FileStem(f.declFile) == ns && self.scope.Has(f.declFile)) {
+                    return Optional.Some(self.BuildCall(self.sym.FuncOverloads(name), fsym, args,
+                        name,
+                        self.mangler.FreeFunc(name, new List[Param](), false, false, false),
+                        Optional[IrExpr].None(), ctx, ce));
+                }
+            }
+            case None { }
+        }
+        return Optional[IrExpr].None();
+    }
+
+    /*
+     * AnyUnbindableArg - True when an argument's type cannot take part in inference: a Result from
+     * an unhandled throwing call, or a type that is already an error
+     */
+    bool func AnyUnbindableArg(List[IrExpr] args) {
+        let int i = 0;
+        while (i < args.Length()) {
+            let IrType ty = Exprs2.TypeOf(args.Get(i));
+            match (ty) { case IrResultType(r) { return true; } default { } }
+            if (Types.IsError(ty)) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /*
+     * InferBinds - Binds each type parameter from the argument types, reporting a conflict.
+     * Returns the names that could not be inferred at all.
+     */
+    List[String] func InferBinds(List[Param] ps, List[String] gparams, List[IrExpr] args,
+                                 StringMap[TypeSpec] binds, String what, ResolveCtx ctx, TextSpan span) {
+        let int i = 0;
+        while (i < ps.Length() && i < args.Length()) {
+            if (!UnifyParam(ps.Get(i).type, Exprs2.TypeOf(args.Get(i)), gparams, binds,
+                            self.mangler)) {
+                self.diag.Error(Codes.ArgTypeMismatch(), ctx.file, span,
+                    "in call to generic '" + what + "', argument " + Int.ToString(i + 1) + " ('" +
+                    self.Describe(Exprs2.TypeOf(args.Get(i))) +
+                    "') conflicts with an earlier binding of the same type parameter");
+            }
+            i = i + 1;
+        }
+        let List[String] missing = new List[String]();
+        let int j = 0;
+        while (j < gparams.Length()) {
+            if (!binds.Has(gparams.Get(j))) { missing.Add("'" + gparams.Get(j) + "'"); }
+            j = j + 1;
+        }
+        return missing;
+    }
+
+    /*
+     * MangledInstance - The instance name a set of bindings produces
+     */
+    String func MangledInstance(String base, List[String] gparams, StringMap[TypeSpec] binds) {
+        let List[String] argNames = new List[String]();
+        let int i = 0;
+        while (i < gparams.Length()) {
+            match (binds.Find(gparams.Get(i))) {
+                case Some(ts) { argNames.Add(SanitizeTypeName(ts)); }
+                case None { argNames.Add("int"); }
+            }
+            i = i + 1;
+        }
+        return self.mangler.GenericInstance(base, argNames);
+    }
+
+    /*
+     * SubCtxOf - The substitution context a set of bindings defines
+     */
+    SubstitutionContext func SubCtxOf(StringMap[TypeSpec] binds) {
+        let StringMap[String] cMap = new StringMap[String]();
+        let List[String] keys = binds.Keys();
+        let int i = 0;
+        while (i < keys.Length()) {
+            match (binds.Find(keys.Get(i))) {
+                case Some(ts) { cMap.Put(keys.Get(i), CTypeOf(ts, self.mangler)); }
+                case None { }
+            }
+            i = i + 1;
+        }
+        return new SubstitutionContext(binds, cMap);
+    }
+
+    /*
+     * ResolveGenericCall - A call to a generic free function: infer the type arguments, mangle the
+     * instance name, queue it for stamping, and build the call to the name it will be emitted under
+     */
+    IrExpr func ResolveGenericCall(FuncTemplate tm, List[IrExpr] args, ResolveCtx ctx, TextSpan span, List[Expr] astArgs) {
+        let FuncDecl fd = tm.decl;
+        let String fallback = self.mangler.FreeFunc(fd.name, new List[Param](), false, false, false);
+
+        if (fd.params.Length() != args.Length()) {
+            self.diag.Error(Codes.WrongArgCount(), ctx.file, span,
+                "generic '" + fd.name + "' expects " + Int.ToString(fd.params.Length()) +
+                " argument(s), got " + Int.ToString(args.Length()));
+            return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Void(), args));
+        }
+        if (self.AnyUnbindableArg(args)) {
+            return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Error(), args));
+        }
+
+        let StringMap[TypeSpec] binds = new StringMap[TypeSpec]();
+        let List[String] missing = self.InferBinds(fd.params, fd.genericParams, args, binds, fd.name, ctx, span);
+        if (missing.Length() > 0) {
+            self.diag.Error(Codes.UndefinedType(), ctx.file, span,
+                "cannot infer type argument " + String.Join(missing, ", ") + " for generic '" +
+                fd.name + "' from its arguments");
+            return IrExpr.IrStaticCall(new IrStaticCall(fallback, self.t.Void(), args));
+        }
+
+        let String mangled = self.MangledInstance(fd.name, fd.genericParams, binds);
+        self.usedFuncTemplates.AddNew(MemberKey(tm.file, fd.name));
+        if (self.genericSeen.AddNew(mangled)) {
+            self.genericQueue.Add(new GenericJob(fd, tm.file, tm.realmKind, binds, mangled, self.scope));
+        }
+
+        let SubstitutionContext sctx = self.SubCtxOf(binds);
+        let List[Param] concreteParams = SubParams(fd.params, sctx);
+        let bool isPrivate = Mods.Has(fd.modifiers, Modifiers.Private);
+        let String cname = isPrivate
+            ? self.mangler.PrivateFreeFunc(Mangle.FileToken(tm.file), mangled, concreteParams,
+                  self.sym.PrivateFuncOverloads(tm.file, mangled).Length() > 1)
+            : self.mangler.FreeFunc(mangled, concreteParams, false, false, false);
+
+        let IrType ret = self.ResolveType(SubOptType(fd.returnType, sctx));
+        self.CoerceArgs(args, Optional.Some(new MethodSig(fd.returnType, concreteParams, true,
+            fd.isThrows, false, fd.annotations, false)), ctx, astArgs);
+
+        if (fd.isThrows) {
+            self.CheckThrowsHandled(ctx, span);
+            return IrExpr.IrThrowsCall(new IrThrowsCall(cname, ret, self.t.Result(ret), args));
+        }
+        return IrExpr.IrStaticCall(new IrStaticCall(cname, ret, args));
+    }
+
+    /*
+     * ResolveGenericMethodCall - The same for a generic method, static or instance, on a class or a module
+     */
+    IrExpr func ResolveGenericMethodCall(MethodTemplate tm, String owner, bool isStatic, List[IrExpr] args, ResolveCtx ctx, TextSpan span,
+                                         Optional[IrExpr] recv, List[Expr] astArgs) {
+        let MethodDecl md = tm.decl;
+        let String fallback = self.mangler.Method(owner, md.name, new List[Param](), false);
+        let String display = self.mangler.DisplayName(owner) + "." + md.name;
+
+        if (md.params.Length() != args.Length()) {
+            self.diag.Error(Codes.WrongArgCount(), ctx.file, span,
+                "generic '" + display + "' expects " + Int.ToString(md.params.Length()) +
+                " argument(s), got " + Int.ToString(args.Length()));
+            return self.CallOrInstance(recv, fallback, self.t.Void(), args);
+        }
+        if (self.AnyUnbindableArg(args)) {
+            return self.CallOrInstance(recv, fallback, self.t.Void(), args);
+        }
+
+        let StringMap[TypeSpec] binds = new StringMap[TypeSpec]();
+        let List[String] missing = self.InferBinds(md.params, md.genericParams, args, binds, display, ctx, span);
+        if (missing.Length() > 0) {
+            self.diag.Error(Codes.UndefinedType(), ctx.file, span,
+                "cannot infer type argument " + String.Join(missing, ", ") + " for generic '" +
+                display + "' from its arguments");
+            return self.CallOrInstance(recv, fallback, self.t.Void(), args);
+        }
+
+        let String mangled = self.MangledInstance(md.name, md.genericParams, binds);
+        let String seenKey = owner + "::" + mangled;
+        self.usedMethodTemplates.AddNew(MemberKey(owner, md.name));
+        if (self.genericSeen.AddNew(seenKey)) {
+            self.genericMethodQueue.Add(new GenericMethodJob(md, owner, tm.file, tm.realmKind, binds, mangled, self.scope));
+        }
+
+        let SubstitutionContext sctx = self.SubCtxOf(binds);
+        let List[Param] concreteParams = SubParams(md.params, sctx);
+        let String cname = self.mangler.Method(owner, mangled, concreteParams, false);
+        let IrType ret = self.ResolveType(SubOptType(md.returnType, sctx));
+        self.CoerceArgs(args, Optional.Some(new MethodSig(md.returnType, concreteParams, isStatic,
+            md.isThrows, false, md.annotations, false)), ctx, astArgs);
+
+        if (md.isThrows) {
+            self.CheckThrowsHandled(ctx, span);
+            match (recv) {
+                case Some(r) {
+                    return IrExpr.IrThrowsInstanceCall(new IrThrowsInstanceCall(r, cname, ret, self.t.Result(ret), args));
+                }
+                case None {
+                    return IrExpr.IrThrowsCall(new IrThrowsCall(cname, ret, self.t.Result(ret), args));
+                }
+            }
+        }
+        return self.CallOrInstance(recv, cname, ret, args);
+    }
+
+    /*
+     * CallOrInstance - A static or instance call, whichever the receiver says
+     */
+    IrExpr func CallOrInstance(Optional[IrExpr] recv, String cname, IrType ret, List[IrExpr] args) {
+        match (recv) {
+            case Some(r) { return IrExpr.IrInstanceCall(new IrInstanceCall(r, cname, ret, args)); }
+            case None { return IrExpr.IrStaticCall(new IrStaticCall(cname, ret, args)); }
+        }
+    }
+
+    /*
+     * ResolveBlock - A block in its own scope, warning once about code after a statement that
+     * always leaves
+     */
+    IrBlock func ResolveBlock(Block b, ResolveCtx ctx, IrType retType) {
+        let ResolveCtx inner = ctx.PushScope(false);
+        let List[IrStmt] stmts = new List[IrStmt]();
+        let int i = 0;
+        while (i < b.stmts.Length()) {
+            stmts.Add(self.ResolveStmt(b.stmts.Get(i), inner, retType));
+            i = i + 1;
+        }
+        let int j = 1;
+        while (j < stmts.Length()) {
+            let IrStmt prev = stmts.Get(j - 1);
+            let bool leaves = self.DefinitelyReturns(prev);
+            match (prev) {
+                case IrBreak(x) { leaves = true; }
+                case IrContinue(x) { leaves = true; }
+                default { }
+            }
+            if (leaves) {
+                self.diag.Warn(Codes.UnreachableCode(), ctx.file, Stmts2.SpanOf(stmts.Get(j)), "unreachable code");
+                break;
+            }
+            j = j + 1;
+        }
+        let IrBlock blk = new IrBlock(stmts);
+        blk.span = b.span;
+        return blk;
+    }
+
+    /*
+     * ResolveStmt - One statement, with the source span carried onto the IR node
+     */
+    IrStmt func ResolveStmt(Stmt s, ResolveCtx ctx, IrType retType) {
+        let IrStmt r = self.ResolveStmtCore(s, ctx, retType);
+        if (TS.IsNone(Stmts2.SpanOf(r))) { Stmts2.SetSpan(r, Stmts.Span(s)); }
+        return r;
+    }
+
+    /*
+     * WrapBlock - A single statement as a block, without double-wrapping one that already is
+     */
+    IrBlock func WrapBlock(Stmt s, ResolveCtx ctx, IrType retType) {
+        match (s) { case Block(b) { return self.ResolveBlock(b, ctx, retType); } default { } }
+        let ResolveCtx inner = ctx.PushScope(false);
+        let List[IrStmt] one = new List[IrStmt]();
+        one.Add(self.ResolveStmt(s, inner, retType));
+        let IrBlock blk = new IrBlock(one);
+        blk.span = Stmts.Span(s);
+        return blk;
+    }
+
+    /*
+     * ResolveStmtCore - The dispatch over every statement node
+     */
+    IrStmt func ResolveStmtCore(Stmt s, ResolveCtx ctx, IrType retType) {
+        match (s) {
+            case NativeStmt(ns) { return IrStmt.IrNativeStmt(new IrNativeStmt(ns.body.c)); }
+            case Block(b) { return IrStmt.IrBlock(self.ResolveBlock(b, ctx, retType)); }
+            case LetStmt(ls) { return IrStmt.IrDeclVar(self.ResolveLet(ls, ctx)); }
+            case AssignStmt(asgn) { return self.ResolveAssign(asgn, ctx); }
+            case ExprStmt(es) { return self.ResolveExprStmt(es, ctx); }
+            case ReturnStmt(rs) { return self.ResolveReturn(rs, ctx, retType); }
+
+            case IfStmt(ifs) {
+                let IrExpr cond = self.ResolveExpr(ifs.cond, ctx);
+                self.ForbidNestedThrows(cond, ctx, false);
+                self.CheckCondition(cond, ctx, false);
+                let IrBlock then = self.WrapBlock(ifs.then, ctx, retType);
+                self.WarnIfEmpty(then, "if", ctx, ifs.span);
+                let Optional[IrBlock] els = Optional[IrBlock].None();
+                match (ifs.otherwise) {
+                    case Some(e) {
+                        let IrBlock eb = self.WrapBlock(e, ctx, retType);
+                        self.WarnIfEmpty(eb, "else", ctx, ifs.span);
+                        els = Optional.Some(eb);
+                    }
+                    case None { }
+                }
+                return IrStmt.IrIf(new IrIf(cond, then, els));
+            }
+
+            case WhileStmt(ws) {
+                let IrExpr cond = self.ResolveExpr(ws.cond, ctx);
+                self.ForbidNestedThrows(cond, ctx, false);
+                self.CheckCondition(cond, ctx, true);
+                let IrBlock body = self.WrapBlock(ws.body, ctx.WithLoop(), retType);
+                self.WarnIfEmpty(body, "while", ctx, ws.span);
+                return IrStmt.IrWhile(new IrWhile(cond, body));
+            }
+
+            case ForStmt(fs) { return IrStmt.IrFor(self.ResolveFor(fs, ctx, retType)); }
+            case ForInStmt(fi) { return IrStmt.IrForIn(self.ResolveForIn(fi, ctx, retType)); }
+
+            case UnsafeBlock(ub) {
+                let ResolveCtx uctx = ctx.WithUnsafe(true).PushScope(false);
+                let List[IrStmt] stmts = new List[IrStmt]();
+                let int i = 0;
+                while (i < ub.stmts.Length()) {
+                    stmts.Add(self.ResolveStmt(ub.stmts.Get(i), uctx, retType));
+                    i = i + 1;
+                }
+                let IrBlock body = new IrBlock(stmts);
+                body.span = ub.span;
+                self.WarnUnsafeManagedTemporary(body, ctx);
+                return IrStmt.IrUnsafeBlock(new IrUnsafeBlock(body));
+            }
+
+            case SwitchStmt(sw) { return IrStmt.IrSwitch(self.ResolveSwitch(sw, ctx, retType)); }
+            case MatchStmt(ms) { return IrStmt.IrMatch(self.ResolveMatch(ms, ctx, retType)); }
+
+            case BreakStmt(b) {
+                if (ctx.loopDepth == 0) {
+                    self.diag.Error(Codes.BreakOutsideLoop(), ctx.file, Stmts.Span(s), "'break' is only valid inside a loop");
+                }
+                if (ctx.inDefer) {
+                    self.diag.Error(Codes.DeferTransfer(), ctx.file, Stmts.Span(s), "a 'defer' body cannot 'break'");
+                }
+                return IrStmt.IrBreak(new IrBreak());
+            }
+            case ContinueStmt(c) {
+                if (ctx.loopDepth == 0) {
+                    self.diag.Error(Codes.BreakOutsideLoop(), ctx.file, Stmts.Span(s), "'continue' is only valid inside a loop");
+                }
+                if (ctx.inDefer) {
+                    self.diag.Error(Codes.DeferTransfer(), ctx.file, Stmts.Span(s), "a 'defer' body cannot 'continue'");
+                }
+                return IrStmt.IrContinue(new IrContinue());
+            }
+
+            case TryCatchStmt(tc) { return IrStmt.IrTryCatch(self.ResolveTryCatch(tc, ctx, retType)); }
+
+            case DeferStmt(ds) {
+                if (ctx.inDefer) {
+                    self.diag.Error(Codes.DeferTransfer(), ctx.file, ds.span, "a 'defer' body cannot itself 'defer'");
+                }
+                match (ds.action) {
+                    case LetStmt(dlet) {
+                        let List[String] hints = new List[String]();
+                        hints.Add("declare the variable before the 'defer' and use it in the " + "deferred action");
+                        hints.Add("or wrap the action in a block: 'defer { ... }'");
+                        self.diag.Error(Codes.NoEffect(), ctx.file, ds.span,
+                            "a 'defer' body cannot be a declaration; '" + dlet.name +
+                            "' would go out of scope immediately", hints);
+                    }
+                    default { }
+                }
+                let ResolveCtx dctx = ctx.WithDefer().PushScope(false);
+                return IrStmt.IrDefer(new IrDefer(self.ResolveStmt(ds.action, dctx, retType)));
+            }
+
+            case ThrowStmt(th) {
+                if (ctx.inDefer) {
+                    self.diag.Error(Codes.DeferTransfer(), ctx.file, Stmts.Span(s), "a 'defer' body cannot 'throw'");
+                }
+                self.CheckThrowsHandled(ctx, Stmts.Span(s));
+                return IrStmt.IrThrow(new IrThrow());
+            }
+
+            case AssignValueStmt(av) { return self.ResolveAssignValue(av, ctx, Stmts.Span(s)); }
+
+            case DebugStmt(d) {
+                if (self.releaseMode) { self.RejectInRelease("debug", ctx, Stmts.Span(s)); }
+                let IrDebug dd = new IrDebug(d.raw);
+                dd.span = Stmts.Span(s);
+                return IrStmt.IrDebug(dd);
+            }
+            case PanicStmt(p) {
+                if (self.releaseMode) { self.RejectInRelease("panic", ctx, Stmts.Span(s)); }
+                if (ctx.realmKind != Realm.Kernel) {
+                    self.diag.Error(Codes.PanicOutsideKernel(), ctx.file, Stmts.Span(s), "'panic' is only valid in the kernel realm");
+                }
+                let IrPanic pp = new IrPanic(p.raw);
+                pp.span = Stmts.Span(s);
+                return IrStmt.IrPanic(pp);
+            }
+        }
+    }
+
+    /*
+     * RejectInRelease - 'debug' and 'panic' are development statements, not shipping ones
+     */
+    void func RejectInRelease(String what, ResolveCtx ctx, TextSpan span) {
+        let List[String] hints = new List[String]();
+        hints.Add("remove it before shipping");
+        self.diag.Error(Codes.DiagInRelease(), ctx.file, span, "'" + what + "' is not allowed in a release build", hints);
+    }
+
+    /*
+     * ResolveAssign - 'x = v' and the compound forms.
+     */
+    IrStmt func ResolveAssign(AssignStmt asgn, ResolveCtx ctx) {
+        match (asgn.target) {
+            case IndexExpr(ixt) { return self.ResolveIndexAssign(ixt, asgn, ctx); }
+            default { }
+        }
+
+        let IrExpr target = self.ResolveExpr(asgn.target, ctx);
+        let IrExpr value = self.ResolveExpr(asgn.value, ctx);
+        self.CheckLValue(target, ctx);
+
+        if (asgn.op == AssignOp.Assign) {
+            if (self.SameStorage(target, value)) {
+                let String shown = "field";
+                match (target) { case IrVar(tv) { shown = tv.name; } default { } }
+                let List[String] hints = new List[String]();
+                hints.Add("did you mean to assign a different value, or to write 'self." + shown + "' on one side?");
+                self.diag.Warn(Codes.SelfAssignment(), ctx.file, asgn.span,
+                    "this assignment stores a value into itself and has no effect", hints);
+            }
+            let IrExpr v = self.CheckRootThrowsValue(value, Exprs2.TypeOf(target), "the assignment target", ctx, asgn.span);
+            return IrStmt.IrAssign(new IrAssign(target, AssignOp.Assign, v));
+        }
+
+        self.ForbidThrowsInAssignForm(value, "a '" + Ops.AssignSym(asgn.op) + "' compound assignment", ctx);
+        let String baseOp = self.BaseOpSym(asgn.op);
+        let String lhsClass = self.DirectClassNameOf(Exprs2.TypeOf(target));
+        if (lhsClass.Length() > 0) {
+            match (self.sym.LookupOperator(lhsClass, baseOp, 1)) {
+                case Some(opSym) {
+                    self.CheckOperatorAccess(lhsClass, baseOp, ctx, asgn.span);
+                    let IrExpr arg = self.CheckOpArg(opSym, value, ctx);
+                    let List[IrExpr] cargs = new List[IrExpr]();
+                    cargs.Add(target);
+                    cargs.Add(arg);
+                    let IrExpr composed = IrExpr.IrStaticCall(new IrStaticCall(opSym.cName, self.ResolveType(opSym.type), cargs));
+                    self.CheckAssign(composed, Exprs2.TypeOf(target), "the assignment target", ctx, Codes.TypeMismatch());
+                    self.ForbidNestedThrows(composed, ctx, false);
+                    return IrStmt.IrAssign(new IrAssign(target, AssignOp.Assign, composed));
+                }
+                case None { }
+            }
+        }
+        self.CheckCompound(asgn.op, target, value, ctx);
+        self.ForbidNestedThrows(value, ctx, false);
+        return IrStmt.IrAssign(new IrAssign(target, asgn.op, self.CompoundValue(asgn, target, value, ctx)));
+    }
+
+    /*
+     * BaseOpSym - The binary operator a compound assignment composes from
+     */
+    String func BaseOpSym(AssignOp op) {
+        match (Ops.BaseOp(op)) { case Some(b) { return Ops.BinSym(b); } case None { return "="; } }
+    }
+
+    /*
+     * CompoundValue - Applies to 'a op= b' the checks and conversion 'a = a op b' would have got
+     * from ResolveBin, and returns the value to store
+     */
+    IrExpr func CompoundValue(AssignStmt asgn, IrExpr target, IrExpr value, ResolveCtx ctx) {
+        match (Ops.BaseOp(asgn.op)) {
+            case None { return value; }
+            case Some(op) {
+                self.CheckShiftCount(op, Exprs2.TypeOf(target), value, ctx, Exprs.Span(asgn.value));
+                self.CheckZeroDivisor(op, value, ctx, Exprs.Span(asgn.value));
+                self.CheckMixedSignedness(op, target, value, ctx, asgn.span);
+                if (op == BinOp.Shl || op == BinOp.Shr) { return value; }
+                return self.InType(value, Exprs2.TypeOf(target));
+            }
+        }
+    }
+
+    /*
+     * ResolveExprStmt - An expression evaluated for its effect
+     */
+    IrStmt func ResolveExprStmt(ExprStmt es, ResolveCtx ctx) {
+        let IrExpr e = self.ResolveExpr(es.e, ctx);
+        self.ForbidNestedThrows(e, ctx, true);
+
+        match (e) {
+            case IrCatchCall(sc) {
+                if (!Types.IsVoid(sc.type) &&
+                    self.ContainsAssignValue(IrStmt.IrBlock(sc.handler))) {
+                    let List[String] hints = new List[String]();
+                    hints.Add("bind the call first: 'let T x = ... catch { assign <value>; };'");
+                    self.diag.Error(Codes.AssignOutsideCatch(), ctx.file, sc.handler.span,
+                        "'assign' needs a declaration to supply a value for, and this call's " +
+                        "result is discarded", hints);
+                }
+            }
+            default { }
+        }
+
+        self.RejectDiscardedRetain(es.e, ctx);
+        self.WarnIfNoEffect(es.e, e, ctx);
+        return IrStmt.IrExprStmt(new IrExprStmt(e));
+    }
+
+    /*
+     * ResolveReturn - 'return' and 'return v'
+     */
+    IrStmt func ResolveReturn(ReturnStmt rs, ResolveCtx ctx, IrType retType) {
+        if (ctx.inDefer) {
+            self.diag.Error(Codes.DeferTransfer(), ctx.file, rs.span, "a 'defer' body cannot 'return'");
+        }
+        if (ctx.inProcessInit) {
+            let List[String] hints = new List[String]();
+            hints.Add("the only function to return from here is the one generated to initialise " +
+                      "this process, so this would leave this variable - and every one declared " +
+                      "below it - holding nothing");
+            hints.Add("end the handler with 'assign <value>;' instead");
+            self.diag.Error(Codes.UninitialisedProcessVar(), ctx.file, rs.span,
+                "a 'catch' handler on a process variable cannot 'return'", hints);
+            return IrStmt.IrReturn(new IrReturn(Optional[IrExpr].None()));
+        }
+
+        match (rs.value) {
+            case None {
+                let bool isResult = false;
+                match (retType) { case IrResultType(r) { isResult = true; } default { } }
+                if (!Types.IsVoid(retType) && !isResult) {
+                    self.diag.Error(Codes.ReturnTypeMismatch(), ctx.file, rs.span,
+                        "function must return '" + self.Describe(retType) + "'");
+                }
+                return IrStmt.IrReturn(new IrReturn(Optional[IrExpr].None()));
+            }
+            case Some(rv) {
+                let IrType want = retType;
+                match (retType) { case IrResultType(rrt) { want = rrt.inner; } default { } }
+                let IrExpr v = self.Coerce(self.ResolveExpr(rv, ctx.WithExpected(want)), retType, ctx);
+                self.ForbidNestedThrows(v, ctx, false);
+                self.CheckAssign(v, retType, "the function's return", ctx, Codes.ReturnTypeMismatch());
+                return IrStmt.IrReturn(new IrReturn(Optional.Some(v)));
+            }
+        }
+    }
+
+    /*
+     * ResolveAssignValue - 'assign v', legal only inside an inline catch handler
+     */
+    IrStmt func ResolveAssignValue(AssignValueStmt av, ResolveCtx ctx, TextSpan span) {
+        match (ctx.assignType) {
+            case None {
+                let List[String] hints = new List[String]();
+                hints.Add("it supplies the value for the declaration the handler belongs to");
+                hints.Add("to return from the enclosing function, use 'return'");
+                self.diag.Error(Codes.AssignOutsideCatch(), ctx.file, span,
+                    "'assign' is only valid inside a 'catch' handler attached to a call", hints);
+                return IrStmt.IrAssignValue(new IrAssignValue(self.ResolveExpr(av.value, ctx)));
+            }
+            case Some(at) {
+                if (ctx.inDefer) {
+                    self.diag.Error(Codes.DeferTransfer(), ctx.file, span, "a 'defer' body cannot 'assign'");
+                }
+                if (Types.IsVoid(at)) {
+                    let List[String] hints = new List[String]();
+                    hints.Add("the handler ends through 'return', 'throw', 'break', or 'continue', " +
+                              "or simply by reaching its closing brace");
+                    hints.Add("give the function a return type - 'throws T func ...' - if the call " +
+                              "was meant to produce one");
+                    self.diag.Error(Codes.AssignOutsideCatch(), ctx.file, span,
+                        "this call produces no value, so there is nothing for 'assign' to supply",
+                        hints);
+                    return IrStmt.IrAssignValue(new IrAssignValue(self.ResolveExpr(av.value, ctx)));
+                }
+                let IrExpr value = self.ResolveExpr(av.value, ctx);
+                self.ForbidNestedThrows(value, ctx, false);
+                let IrExpr c = self.Coerce(value, at, ctx);
+                self.CheckAssign(c, at, "'assign'", ctx, Codes.TypeMismatch());
+                return IrStmt.IrAssignValue(new IrAssignValue(c));
+            }
+        }
+    }
+
+    /*
+     * ResolveFor - A C-style for. Both clauses go through the full statement resolver, so an
+     * assignment in one gets lvalue, type and throws checking like any other.
+     */
+    IrFor func ResolveFor(ForStmt fs, ResolveCtx ctx, IrType retType) {
+        let ResolveCtx fctx = ctx.PushScope(false).WithLoop();
+        let Optional[IrStmt] init = Optional[IrStmt].None();
+        match (fs.init) {
+            case Some(x) { init = Optional.Some(self.ResolveStmt(x, fctx, retType)); }
+            case None { }
+        }
+        let Optional[IrExpr] cond = Optional[IrExpr].None();
+        match (fs.cond) {
+            case Some(c) {
+                let IrExpr rc = self.ResolveExpr(c, fctx);
+                self.ForbidNestedThrows(rc, fctx, false);
+                self.CheckCondition(rc, fctx, true);
+                cond = Optional.Some(rc);
+            }
+            case None { }
+        }
+        let Optional[IrStmt] step = Optional[IrStmt].None();
+        match (fs.step) {
+            case Some(x) { step = Optional.Some(self.ResolveStmt(x, fctx, retType)); }
+            case None { }
+        }
+        let IrBlock body = self.ResolveBlock(fs.body, fctx, retType);
+        self.WarnIfEmpty(body, "for", fctx, fs.span);
+        return new IrFor(init, cond, step, body);
+    }
+
+    /*
+     * ResolveForIn - Iteration over a fixed array, or over any class with both 'Length()'
+     * returning an integer and 'Get(int)'. There is no iterator protocol beyond that pair.
+     */
+    IrForIn func ResolveForIn(ForInStmt fi, ResolveCtx ctx, IrType retType) {
+        let IrExpr collection = self.ResolveExpr(fi.collection, ctx);
+        self.ForbidNestedThrows(collection, ctx, false);
+
+        match (Exprs2.TypeOf(collection)) {
+            case IrArrayType(at) {
+                let ResolveCtx ainner = ctx.PushScope(false).WithLoop();
+                self.CheckNotReservedLocal(fi.varName, fi.span, "loop variable", ctx);
+                ainner.locals.Declare(fi.varName, at.elem, false);
+                let IrBlock abody = self.ResolveBlock(fi.body, ainner, retType);
+                self.WarnIfEmpty(abody, "for..in", ctx, fi.span);
+                return new IrForIn(fi.varName, at.elem, "", "", collection, abody, at.size);
+            }
+            default { }
+        }
+
+        let String collClass = self.ClassNameOf(Exprs2.TypeOf(collection));
+        let String lenCName = "";
+        let String getCName = "";
+        let IrType elemType = self.t.Int();
+
+        let Optional[Symbol] lenSym = collClass.Length() > 0
+            ? self.sym.LookupMethod(collClass, "Length") : Optional[Symbol].None();
+        let Optional[Symbol] getSym = collClass.Length() > 0
+            ? self.sym.LookupMethod(collClass, "Get") : Optional[Symbol].None();
+
+        let bool lengthOk = false;
+        match (lenSym) {
+            case Some(l) {
+                match (l.sig) {
+                    case Some(g) {
+                        lengthOk = g.params.Length() == 0 && self.IsInteger(self.ResolveType(l.type));
+                    }
+                    case None { }
+                }
+            }
+            case None { }
+        }
+        let bool getOk = false;
+        match (getSym) {
+            case Some(gs) {
+                match (gs.sig) {
+                    case Some(g) {
+                        getOk = g.params.Length() == 1 && self.IsInteger(self.ResolveTypeSpec(g.params.Get(0).type));
+                    }
+                    case None { }
+                }
+            }
+            case None { }
+        }
+
+        if (lengthOk && getOk) {
+            match (lenSym) { case Some(l) { lenCName = l.cName; } case None { } }
+            match (getSym) {
+                case Some(gs) { getCName = gs.cName; elemType = self.ResolveType(gs.type); }
+                case None { }
+            }
+        } else if (Types.IsError(Exprs2.TypeOf(collection))) {
+            elemType = self.t.Error();
+        } else {
+            let String why = "";
+            if (collClass.Length() > 0) {
+                if (!lengthOk && !getOk) { why = " (no 'Length() -> int' or 'Get(int)' method)"; }
+                else if (!lengthOk) { why = " (no 'Length() -> int' method)"; }
+                else { why = " (no 'Get(int)' method)"; }
+            }
+            self.diag.Error(Codes.NotIterable(), ctx.file, Exprs.Span(fi.collection),
+                "'" + self.Describe(Exprs2.TypeOf(collection)) +
+                "' is not iterable with 'for..in'" + why);
+        }
+
+        let ResolveCtx inner = ctx.PushScope(false).WithLoop();
+        self.CheckNotReservedLocal(fi.varName, fi.span, "loop variable", ctx);
+        inner.locals.Declare(fi.varName, elemType, false);
+        let IrBlock body = self.ResolveBlock(fi.body, inner, retType);
+        self.WarnIfEmpty(body, "for..in", ctx, fi.span);
+        return new IrForIn(fi.varName, elemType, lenCName, getCName, collection, body, 0 - 1);
+    }
+
+    /*
+     * ResolveSwitch - A switch over an integer or an enum. There is no fallthrough, so each arm is
+     * an ordinary block.
+     */
+    IrSwitch func ResolveSwitch(SwitchStmt sw, ResolveCtx ctx, IrType retType) {
+        let IrExpr scrut = self.ResolveExpr(sw.scrutinee, ctx);
+        self.ForbidNestedThrows(scrut, ctx, false);
+
+        let IrType st = Exprs2.TypeOf(scrut);
+        let bool isEnum = false;
+        match (st) { case IrEnumType(e) { isEnum = true; } default { } }
+        if (!(self.IsInteger(st) || isEnum || Types.IsError(st))) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, Exprs.Span(sw.scrutinee),
+                "switch requires an integer or enum value, got '" + self.Describe(st) + "'");
+        }
+
+        let List[IrSwitchCase] cases = new List[IrSwitchCase]();
+        let StringSet seenLabels = new StringSet();
+        let int i = 0;
+        while (i < sw.cases.Length()) {
+            let SwitchCase c = sw.cases.Get(i);
+            let List[IrExpr] labels = new List[IrExpr]();
+            let int j = 0;
+            while (j < c.labels.Length()) {
+                labels.Add(self.ResolveExpr(c.labels.Get(j), ctx));
+                j = j + 1;
+            }
+            let int k = 0;
+            while (k < labels.Length()) {
+                let IrExpr lbl = labels.Get(k);
+                if (!self.ComparableEq(scrut, lbl)) {
+                    self.diag.Error(Codes.TypeMismatch(), ctx.file, Exprs2.SpanOf(lbl),
+                        "case label of type '" + self.Describe(Exprs2.TypeOf(lbl)) +
+                        "' is not comparable to the switch value '" + self.Describe(st) + "'");
+                }
+                let String key = self.ConstLabelKey(lbl);
+                if (key.Length() > 0 && !seenLabels.AddNew(key)) {
+                    self.diag.Error(Codes.DuplicateName(), ctx.file, Exprs2.SpanOf(lbl),
+                        "this 'case' value is already handled by an earlier arm");
+                }
+                k = k + 1;
+            }
+            cases.Add(new IrSwitchCase(labels, self.ResolveBlock(c.body, ctx, retType)));
+            i = i + 1;
+        }
+
+        let Optional[IrBlock] def = Optional[IrBlock].None();
+        match (sw.otherwise) {
+            case Some(d) { def = Optional.Some(self.ResolveBlock(d, ctx, retType)); }
+            case None { }
+        }
+        return new IrSwitch(scrut, cases, def);
+    }
+
+    /*
+     * ConstLabelKey - A duplicate-detection key for a constant case label, "" for one that can't be checked.
+     */
+    String func ConstLabelKey(IrExpr lbl) {
+        match (lbl) {
+            case IrLitInt(li) { return "n:" + Long.ToString(li.value); }
+            case IrLitChar(lc) { return "n:" + Int.ToString(lc.codepoint); }
+            case IrEnumConst(ec) { return "e:" + ec.enumName + "." + ec.member; }
+            default { return ""; }
+        }
+    }
+
+    /*
+     * ResolveMatch - A match over a union. Without a default it must cover every variant, which is
+     * what makes adding a variant a compile error at every site that handles them.
+     */
+    IrMatch func ResolveMatch(MatchStmt ms, ResolveCtx ctx, IrType retType) {
+        let IrExpr scrut = self.ResolveExpr(ms.scrutinee, ctx);
+        self.ForbidNestedThrows(scrut, ctx, false);
+
+        let String uname = "";
+        match (Exprs2.TypeOf(scrut)) { case IrUnionType(ut) { uname = ut.name; } default { } }
+
+        if (uname.Length() == 0) {
+            if (!Types.IsError(Exprs2.TypeOf(scrut))) {
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, Exprs.Span(ms.scrutinee),
+                    "'match' requires a union value, got '" +
+                    self.Describe(Exprs2.TypeOf(scrut)) + "'");
+            }
+            let List[IrMatchCase] fallbackCases = new List[IrMatchCase]();
+            let int i = 0;
+            while (i < ms.cases.Length()) {
+                fallbackCases.Add(new IrMatchCase(0, new List[IrMatchBind](),
+                    self.ResolveBlock(ms.cases.Get(i).body, ctx, retType)));
+                i = i + 1;
+            }
+            let Optional[IrBlock] fdef = Optional[IrBlock].None();
+            match (ms.otherwise) {
+                case Some(d) { fdef = Optional.Some(self.ResolveBlock(d, ctx, retType)); }
+                case None { }
+            }
+            return new IrMatch(scrut, self.t.UnionType("?"), fallbackCases, fdef);
+        }
+
+        let List[UnionVariant] variants = new List[UnionVariant]();
+        match (self.sym.UnionDef(uname)) { case Some(v) { variants = v; } case None { } }
+
+        let List[IrMatchCase] cases = new List[IrMatchCase]();
+        let StringSet covered = new StringSet();
+        let int ci = 0;
+        while (ci < ms.cases.Length()) {
+            let MatchCase c = ms.cases.Get(ci);
+            ci = ci + 1;
+
+            let int idx = self.VariantIndex(variants, c.variant);
+            if (idx < 0) {
+                self.diag.Error(Codes.UndefinedVariable(), ctx.file, c.span,
+                    "union '" + uname + "' has no variant '" + c.variant + "'");
+                cases.Add(new IrMatchCase(0, new List[IrMatchBind](), self.ResolveBlock(c.body, ctx, retType)));
+                continue;
+            }
+            if (!covered.AddNew(Int.ToString(idx))) {
+                self.diag.Error(Codes.DuplicateName(), ctx.file, c.span,
+                    "variant '" + c.variant + "' is already matched in this 'match'");
+            }
+
+            let List[Param] payload = variants.Get(idx).variantFields;
+            if (c.bindings.Length() != payload.Length()) {
+                self.diag.Error(Codes.WrongArgCount(), ctx.file, c.span,
+                    "'" + c.variant + "' has " + Int.ToString(payload.Length()) +
+                    " field(s), but " + Int.ToString(c.bindings.Length()) +
+                    " binding(s) were given");
+            }
+
+            let ResolveCtx caseCtx = ctx.PushScope(false);
+            let List[IrMatchBind] binds = new List[IrMatchBind]();
+            let int b = 0;
+            while (b < c.bindings.Length() && b < payload.Length()) {
+                let IrType ft = self.ResolveTypeSpec(payload.Get(b).type);
+                self.CheckNotReservedLocal(c.bindings.Get(b), c.span, "binding", ctx);
+                caseCtx.locals.Declare(c.bindings.Get(b), ft, false);
+                binds.Add(new IrMatchBind(payload.Get(b).name, c.bindings.Get(b), ft));
+                b = b + 1;
+            }
+            cases.Add(new IrMatchCase(idx, binds, self.ResolveBlock(c.body, caseCtx, retType)));
+        }
+
+        let Optional[IrBlock] def = Optional[IrBlock].None();
+        match (ms.otherwise) {
+            case Some(d) { def = Optional.Some(self.ResolveBlock(d, ctx, retType)); }
+            case None { }
+        }
+
+        let int coveredCount = covered.ToList().Length();
+        if (IsSome(def) && coveredCount == variants.Length() && variants.Length() > 0) {
+            let List[String] hints = new List[String]();
+            hints.Add("remove the 'default' so a new variant becomes a compile error instead of " + "silently falling through");
+            self.diag.Warn(Codes.UnreachableCase(), ctx.file, ms.span,
+                "this 'default' can never run: all " + Int.ToString(variants.Length()) +
+                " variant(s) of '" + uname + "' are already matched", hints);
+        }
+        if (IsNone(def) && coveredCount < variants.Length()) {
+            let List[String] missingList = new List[String]();
+            let int m = 0;
+            while (m < variants.Length()) {
+                if (!covered.Has(Int.ToString(m))) { missingList.Add(variants.Get(m).name); }
+                m = m + 1;
+            }
+            self.diag.Error(Codes.NonExhaustiveMatch(), ctx.file, ms.span,
+                "'match' on '" + uname + "' is not exhaustive; missing variant(s): " +
+                String.Join(missingList, ", ") + " (add a 'default' case or handle them all)");
+        }
+        return new IrMatch(scrut, self.t.UnionType(uname), cases, def);
+    }
+
+    /*
+     * ResolveTryCatch - The try block carries a label a throwing call inside it jumps to
+     */
+    IrTryCatch func ResolveTryCatch(TryCatchStmt tc, ResolveCtx ctx, IrType retType) {
+        let int seq = self.labelSeq;
+        self.labelSeq = self.labelSeq + 1;
+        let ResolveCtx tctx = ctx.WithTry("__catch_" + Int.ToString(seq));
+        let IrBlock tryBlock = self.ResolveBlock(tc.tryBlock, tctx, retType);
+        let IrBlock catchBlock = self.ResolveBlock(tc.catchBlock, ctx, retType);
+        return new IrTryCatch(tryBlock, catchBlock, seq);
+    }
+
+    // TODO: ResolveLet, ResolveClass/Process/Union/Enum, Generic draining & local safety walks
 }
