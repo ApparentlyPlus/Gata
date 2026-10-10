@@ -5856,5 +5856,1966 @@ class TypeResolver {
         return new IrTryCatch(tryBlock, catchBlock, seq);
     }
 
-    // TODO: ResolveLet, ResolveClass/Process/Union/Enum, Generic draining & local safety walks
+    /*
+     * ResolveLet - A declaration: settle its type, resolve the initialiser, check assignability,
+     * and bind the name.
+     */
+    IrDeclVar func ResolveLet(LetStmt ls, ResolveCtx ctx) {
+        let bool hasDeclared = false;
+        let IrType declared = self.t.Int();
+        match (ls.type) {
+            case Some(ts) {
+                self.CheckType(ls.type, ctx, ls.span, false);
+                declared = self.ResolveTypeSpec(ts);
+                hasDeclared = true;
+            }
+            case None { }
+        }
+
+        let ResolveCtx ictx = hasDeclared ? ctx.WithExpected(declared) : ctx;
+        let Optional[IrExpr] init = Optional[IrExpr].None();
+        match (ls.init) {
+            case Some(e) { init = Optional.Some(self.ResolveExpr(e, ictx)); }
+            case None { }
+        }
+
+        let IrType type = self.t.Int();
+        if (hasDeclared) {
+            type = declared;
+        } else {
+            match (init) {
+                case None {
+                    self.diag.Error(Codes.CannotInfer(), ctx.file, ls.span,
+                        "cannot infer a type for '" + ls.name + "'; add a type ('let int " +
+                        ls.name + ";') or an initializer");
+                }
+                case Some(iv) {
+                    type = Exprs2.TypeOf(iv);
+                    match (type) { case IrResultType(rt) { type = rt.inner; } default { } }
+
+                    let bool isNull = false;
+                    match (iv) { case IrLitNull(x) { isNull = true; } default { } }
+                    if (isNull) {
+                        self.diag.Error(Codes.CannotInfer(), ctx.file, ls.span,
+                            "cannot infer a type for '" + ls.name +
+                            "' from 'null'; give it an explicit type");
+                        type = self.t.Int();
+                    } else if (Types.IsVoid(type)) {
+                        self.diag.Error(Codes.CannotInfer(), ctx.file, ls.span,
+                            "cannot declare '" + ls.name +
+                            "': the initializer has no value (its type is 'void')");
+                        type = self.t.Int();
+                    }
+                }
+            }
+        }
+
+        match (init) {
+            case Some(iv) {
+                let bool isResult = false;
+                let IrType inner = self.t.Void();
+                match (Exprs2.TypeOf(iv)) {
+                    case IrResultType(irt) { isResult = true; inner = irt.inner; }
+                    default { }
+                }
+                if (!isResult) {
+                    let IrExpr c = self.Coerce(iv, type, ctx);
+                    init = Optional.Some(c);
+                    if (hasDeclared) {
+                        self.CheckAssign(c, type, "'" + ls.name + "'", ctx, Codes.TypeMismatch());
+                    }
+                } else if (hasDeclared) {
+                    let IrExpr probe = IrExpr.IrVar(new IrVar(ls.name, inner, false));
+                    if (!self.Assignable(probe, type)) {
+                        self.diag.Error(Codes.TypeMismatch(), ctx.file, Exprs2.SpanOf(iv),
+                            "this throwing call produces '" + self.Describe(inner) +
+                            "', which cannot initialize '" + ls.name + "' of type '" +
+                            self.Describe(type) + "'");
+                    }
+                }
+            }
+            case None { }
+        }
+
+        match (init) {
+            case Some(iv) {
+                self.ForbidNestedThrows(iv, ctx, true);
+                match (iv) {
+                    case IrCatchCall(cc) {
+                        if (!self.AssignsOrExits(IrStmt.IrBlock(cc.handler))) {
+                            let List[String] hints = new List[String]();
+                            hints.Add("end every path with 'assign <value>;'");
+                            hints.Add("or leave the handler through 'return', 'throw', 'break', " + "or 'continue'");
+                            self.diag.Error(Codes.CatchHandlerNoAssign(), ctx.file, cc.handler.span,
+                                "this 'catch' handler can finish without supplying a value for '" +
+                                ls.name + "'", hints);
+                        }
+                    }
+                    default { }
+                }
+            }
+            case None { }
+        }
+
+        self.CheckNotReservedLocal(ls.name, ls.span, "variable", ctx);
+
+        if (ctx.locals.DeclaredHere(ls.name)) {
+            self.diag.Error(Codes.DuplicateName(), ctx.file, ls.span, "'" + ls.name + "' is already declared in this scope");
+        } else if (ctx.locals.CollidesWithParam(ls.name)) {
+            let List[String] hints = new List[String]();
+            hints.Add("a parameter and a top-level local share one scope; rename one of them");
+            hints.Add("shadowing is fine inside a nested block");
+            self.diag.Error(Codes.DuplicateName(), ctx.file, ls.span, "'" + ls.name + "' is already a parameter of this function", hints);
+        } else if (ctx.locals.ShadowsOuter(ls.name)) {
+            let List[String] hints = new List[String]();
+            hints.Add("rename this one if the outer variable was meant to stay reachable");
+            self.diag.Warn(Codes.ShadowedVariable(), ctx.file, ls.span, "'" + ls.name 
+            + "' shadows a variable of the same name from an enclosing scope", hints);
+        } else if (self.processStateNames.Has(ls.name)) {
+            let List[String] hints = new List[String]();
+            hints.Add("writes here change this local, not the state the other threads read");
+            hints.Add("rename this one if the process variable was meant to stay reachable");
+            self.diag.Warn(Codes.ShadowedVariable(), ctx.file, ls.span, "'" + ls.name + "' shadows the process variable of the same name", hints);
+        }
+
+        self.WarnManagedFixedArray(type, "'" + ls.name + "'", ctx, ls.span);
+        ctx.locals.Declare(ls.name, type, false);
+        return new IrDeclVar(ls.name, type, init);
+    }
+
+    /*
+     * ResolveIndexAssign - 'a[i] = v' and its compound forms.
+     */
+    IrStmt func ResolveIndexAssign(IndexExpr ixt, AssignStmt asgn, ResolveCtx ctx) {
+        let IrExpr obj = self.ResolveExpr(ixt.object, ctx);
+        let IrExpr idx = self.ResolveExpr(ixt.index, ctx);
+        let String cls = self.DirectClassNameOf(Exprs2.TypeOf(obj));
+
+        if (cls.Length() > 0) {
+            match (self.IndexSetter(cls)) {
+                case Some(setOp) {
+                    return self.ResolveSetterAssign(ixt, asgn, ctx, obj, idx, cls, setOp);
+                }
+                case None {
+                    if (IsSome(self.IndexGetter(cls))) {
+                        self.diag.Error(Codes.NoIndexSetter(), ctx.file, asgn.span,
+                            "'" + self.Describe(Exprs2.TypeOf(obj)) +
+                            "' has a '[]' getter but no '[]=' setter; cannot assign to it");
+                        return IrStmt.IrExprStmt(new IrExprStmt(
+                            IrExpr.IrLitInt(new IrLitInt(0L, self.t.Int(), Optional[String].None()))));
+                    }
+                }
+            }
+        }
+
+        let IrType elem = self.ElementTypeOf(obj, ctx, ixt.span);
+        self.CheckIndexIsInteger(idx, ctx, Exprs.Span(ixt.index));
+        let IrExpr val = self.ResolveExpr(asgn.value, ctx);
+
+        if (asgn.op == AssignOp.Assign) {
+            let IrIndex tgt = new IrIndex(obj, idx, elem);
+            tgt.span = ixt.span;
+            let IrExpr v = self.CheckRootThrowsValue(val, elem, "the assignment target", ctx, asgn.span);
+            return IrStmt.IrAssign(new IrAssign(IrExpr.IrIndex(tgt), AssignOp.Assign, v));
+        }
+
+        let String elemBaseOp = self.BaseOpSym(asgn.op);
+        let String elemClass = self.DirectClassNameOf(elem);
+        if (elemClass.Length() > 0) {
+            match (self.sym.LookupOperator(elemClass, elemBaseOp, 1)) {
+                case Some(elemOp) {
+                    self.CheckOperatorAccess(elemClass, elemBaseOp, ctx, asgn.span);
+                    let IrExpr arg = self.CheckOpArg(elemOp, val, ctx);
+                    let List[IrStmt] stmts = new List[IrStmt]();
+                    let IrExpr objRef = self.HoistIfImpure(obj, "__ixo", stmts);
+                    let IrExpr idxRef = self.HoistIfImpure(idx, "__ixi", stmts);
+                    let IrIndex readT = new IrIndex(objRef, idxRef, elem);
+                    readT.span = ixt.span;
+                    let IrIndex writeT = new IrIndex(objRef, idxRef, elem);
+                    writeT.span = ixt.span;
+                    let List[IrExpr] cargs = new List[IrExpr]();
+                    cargs.Add(IrExpr.IrIndex(readT));
+                    cargs.Add(arg);
+                    let IrExpr composed = IrExpr.IrStaticCall(
+                        new IrStaticCall(elemOp.cName, self.ResolveType(elemOp.type), cargs));
+                    self.CheckAssign(composed, elem, "the assignment target", ctx, Codes.TypeMismatch());
+                    self.ForbidNestedThrows(composed, ctx, false);
+                    stmts.Add(IrStmt.IrAssign(new IrAssign(IrExpr.IrIndex(writeT), AssignOp.Assign, composed)));
+                    return self.Seq(stmts, asgn.span);
+                }
+                case None { }
+            }
+        }
+
+        let IrIndex plainT = new IrIndex(obj, idx, elem);
+        plainT.span = ixt.span;
+        let IrExpr plain = IrExpr.IrIndex(plainT);
+        self.CheckCompound(asgn.op, plain, val, ctx);
+        self.ForbidNestedThrows(val, ctx, false);
+        return IrStmt.IrAssign(new IrAssign(plain, asgn.op, val));
+    }
+
+    /*
+     * ResolveSetterAssign - The '[]=' half of ResolveIndexAssign
+     */
+    IrStmt func ResolveSetterAssign(IndexExpr ixt, AssignStmt asgn, ResolveCtx ctx, IrExpr obj, IrExpr idx, String cls, Symbol setOp) {
+        self.CheckOperatorAccess(cls, "[]=", ctx, asgn.span);
+        let IrType idxType = self.ResolveTypeSpec(self.SigParam(setOp, 0));
+        let IrType valType = self.ResolveTypeSpec(self.SigParam(setOp, 1));
+        let IrExpr ci = self.Coerce(idx, idxType, ctx);
+        self.CheckAssign(ci, idxType, "the index", ctx, Codes.TypeMismatch());
+
+        if (asgn.op == AssignOp.Assign) {
+            let IrExpr value = self.Coerce(self.ResolveExpr(asgn.value, ctx), valType, ctx);
+            self.CheckAssign(value, valType, "the assignment target", ctx, Codes.TypeMismatch());
+            self.ForbidThrowsInAssignForm(value, "an index assignment through a '[]=' operator", ctx);
+            self.ForbidNestedThrows(value, ctx, false);
+            let List[IrExpr] sargs = new List[IrExpr]();
+            sargs.Add(ci);
+            sargs.Add(value);
+            let IrExprStmt st = new IrExprStmt(IrExpr.IrInstanceCall(new IrInstanceCall(obj, setOp.cName, self.t.Void(), sargs)));
+            st.span = asgn.span;
+            return IrStmt.IrExprStmt(st);
+        }
+
+        let List[IrStmt] stmts = new List[IrStmt]();
+        let IrExpr objRef = self.HoistIfImpure(obj, "__ixo", stmts);
+        let IrExpr idxRef = self.HoistIfImpure(ci, "__ixi", stmts);
+
+        let IrExpr current = IrExpr.IrLitInt(new IrLitInt(0L, self.t.Int(), Optional[String].None()));
+        match (self.IndexGetter(cls)) {
+            case Some(getOp) {
+                self.CheckOperatorAccess(cls, "[]", ctx, ixt.span);
+                let IrInstanceCall gc = new IrInstanceCall(objRef, getOp.cName,
+                    self.ResolveType(getOp.type), self.OneArg(idxRef));
+                gc.span = ixt.span;
+                current = IrExpr.IrInstanceCall(gc);
+            }
+            case None {
+                self.diag.Error(Codes.NoIndexSetter(), ctx.file, asgn.span,
+                    "'" + self.Describe(Exprs2.TypeOf(obj)) +
+                    "' has '[]=' but no '[]' getter; cannot use a compound assignment");
+            }
+        }
+
+        let IrExpr rhs = self.ResolveExpr(asgn.value, ctx);
+        let String baseOp = self.BaseOpSym(asgn.op);
+        let String elemClass = self.DirectClassNameOf(Exprs2.TypeOf(current));
+        let IrExpr combined = current;
+        let bool viaOperator = false;
+        if (elemClass.Length() > 0) {
+            match (self.sym.LookupOperator(elemClass, baseOp, 1)) {
+                case Some(elemOp) {
+                    self.CheckOperatorAccess(elemClass, baseOp, ctx, asgn.span);
+                    let IrExpr arg = self.CheckOpArg(elemOp, rhs, ctx);
+                    let List[IrExpr] cargs = new List[IrExpr]();
+                    cargs.Add(current);
+                    cargs.Add(arg);
+                    combined = IrExpr.IrStaticCall(new IrStaticCall(elemOp.cName, self.ResolveType(elemOp.type), cargs));
+                    viaOperator = true;
+                }
+                case None { }
+            }
+        }
+        if (!viaOperator) {
+            self.CheckCompound(asgn.op, current, rhs, ctx);
+            match (Ops.BaseOp(asgn.op)) {
+                case Some(bop) {
+                    combined = IrExpr.IrBinOp(new IrBinOp(bop, current, rhs, Exprs2.TypeOf(current)));
+                }
+                case None { }
+            }
+        }
+
+        let IrExpr value2 = self.Coerce(combined, valType, ctx);
+        self.ForbidNestedThrows(value2, ctx, false);
+        let List[IrExpr] sargs2 = new List[IrExpr]();
+        sargs2.Add(idxRef);
+        sargs2.Add(value2);
+        stmts.Add(IrStmt.IrExprStmt(new IrExprStmt(IrExpr.IrInstanceCall(
+            new IrInstanceCall(objRef, setOp.cName, self.t.Void(), sargs2)))));
+        return self.Seq(stmts, asgn.span);
+    }
+
+    /*
+     * ResolveGenericUnionConstruct - 'Maybe.Found(7)' where Maybe is generic: decide WHICH stamped instance is meant.
+     */
+    Optional[IrExpr] func ResolveGenericUnionConstruct(String baseName, String variant, List[IrExpr] args, ResolveCtx ctx, TextSpan span) {
+        let List[String] instances = new List[String]();
+        let List[String] all = self.mangler.InstancesOf(baseName);
+        let int i = 0;
+        while (i < all.Length()) {
+            if (self.sym.IsUnion(all.Get(i))) { instances.Add(all.Get(i)); }
+            i = i + 1;
+        }
+
+        if (instances.Length() == 0) {
+            if (self.mangler.IsGenericTemplate(baseName)) {
+                let List[String] hints = new List[String]();
+                hints.Add("name the type somewhere first, e.g. 'let " + baseName + "[int] x = " +
+                          baseName + "." + variant + "(...);'");
+                self.diag.Error(Codes.CannotInfer(), ctx.file, span,
+                    "generic '" + baseName + "' is never instantiated, so '" + baseName + "." +
+                    variant + "' has no type", hints);
+                return Optional.Some(IrExpr.IrUnionConstruct(new IrUnionConstruct(self.t.UnionType(baseName), 0, args)));
+            }
+            return Optional[IrExpr].None();
+        }
+
+        let List[String] candidates = new List[String]();
+        let int j = 0;
+        while (j < instances.Length()) {
+            match (self.sym.UnionDef(instances.Get(j))) {
+                case Some(variants) {
+                    let int idx = self.VariantIndex(variants, variant);
+                    if (idx >= 0 && variants.Get(idx).variantFields.Length() == args.Length()) {
+                        candidates.Add(instances.Get(j));
+                    }
+                }
+                case None { }
+            }
+            j = j + 1;
+        }
+
+        if (candidates.Length() == 0) {
+            let List[String] hints = new List[String]();
+            hints.Add("instantiated as: " + self.DisplayList(instances));
+            self.diag.Error(Codes.UndefinedVariable(), ctx.file, span,
+                "no instantiation of generic union '" + baseName + "' has a variant '" + variant +
+                "' taking " + Int.ToString(args.Length()) + " argument(s)", hints);
+            return Optional.Some(IrExpr.IrUnionConstruct(new IrUnionConstruct(self.t.UnionType(instances.Get(0)), 0, args)));
+        }
+
+        let List[String] accepting = new List[String]();
+        let int k = 0;
+        while (k < candidates.Length()) {
+            match (self.sym.UnionDef(candidates.Get(k))) {
+                case Some(variants) {
+                    let List[Param] payload = variants.Get(self.VariantIndex(variants, variant)).variantFields;
+                    let bool ok = true;
+                    let int a = 0;
+                    while (a < args.Length() && ok) {
+                        ok = self.Assignable(args.Get(a), self.ResolveTypeSpec(payload.Get(a).type));
+                        a = a + 1;
+                    }
+                    if (ok) { accepting.Add(candidates.Get(k)); }
+                }
+                case None { }
+            }
+            k = k + 1;
+        }
+
+        let String chosen = accepting.Length() == 1 ? accepting.Get(0) : "";
+        if (chosen.Length() == 0) {
+            match (ctx.expected) {
+                case Some(want) {
+                    match (want) {
+                        case IrUnionType(wu) {
+                            let List[String] pool = accepting.Length() == 0 ? candidates : accepting;
+                            if (pool.Contains(wu.name)) { chosen = wu.name; }
+                        }
+                        default { }
+                    }
+                }
+                case None { }
+            }
+        }
+
+        if (chosen.Length() == 0) {
+            let List[String] pool = accepting.Length() > 0 ? accepting : candidates;
+            let List[String] hints = new List[String]();
+            hints.Add("it could be: " + self.DisplayList(pool));
+            hints.Add("give the target an explicit type, e.g. 'let " +
+                      self.mangler.DisplayName(candidates.Get(0)) + " x = " + baseName + "." +
+                      variant + "(...);'");
+            self.diag.Error(Codes.CannotInfer(), ctx.file, span,
+                "cannot tell which instantiation of '" + baseName + "' this means", hints);
+            chosen = candidates.Get(0);
+        }
+
+        return Optional.Some(self.ResolveUnionConstruct(chosen, variant, args, ctx, span));
+    }
+
+    /*
+     * ResolveBodyOrNative - A method body: either resolved statements, or raw C left verbatim
+     */
+    void func ResolveBodyOrNative(MethodBody b, ResolveCtx ctx, IrType ret, ref Optional[IrBlock] body, ref Optional[String] native) {
+        body = Optional[IrBlock].None();
+        native = Optional[String].None();
+        match (b) {
+            case NativeMethodBody(nmb) { native = Optional.Some(nmb.native.c); }
+            case BlockBody(bb) {
+                body = Optional.Some(self.ResolveBlock(bb.block, ctx.WithRetType(ret), ret));
+            }
+        }
+    }
+
+    /*
+     * ParamsToIr - A parameter list in IR form
+     */
+    List[IrParam] func ParamsToIr(List[Param] ps) {
+        let List[IrParam] out = new List[IrParam]();
+        let int i = 0;
+        while (i < ps.Length()) {
+            let Param p = ps.Get(i);
+            out.Add(new IrParam(p.name, self.ResolveTypeSpec(p.type), p.isRef));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /*
+     * DeclareParams - Binds every parameter in a function's scope
+     */
+    void func DeclareParams(List[Param] ps, ResolveCtx ctx) {
+        let int i = 0;
+        while (i < ps.Length()) {
+            let Param p = ps.Get(i);
+            ctx.locals.Declare(p.name, self.ResolveTypeSpec(p.type), p.isRef);
+            i = i + 1;
+        }
+    }
+
+    /*
+     * CheckParamTypes - Every parameter's written type
+     */
+    void func CheckParamTypes(List[Param] ps, ResolveCtx ctx) {
+        let int i = 0;
+        while (i < ps.Length()) {
+            self.CheckType(Optional.Some(ps.Get(i).type), ctx, ps.Get(i).span, false);
+            i = i + 1;
+        }
+    }
+
+    /*
+     * HasKeep - True when a declaration carries '@keep'
+     */
+    bool func HasKeep(List[Annotation] anns) {
+        let int i = 0;
+        while (i < anns.Length()) {
+            match (anns.Get(i)) { case KeepAnnotation(k) { return true; } default { } }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /*
+     * ResolveClass - A class or module, with every field, method and operator
+     */
+    IrClass func ResolveClass(ClassDecl cd, ResolveCtx ctx) {
+        let bool lib = ctx.realmKind == Realm.None;
+        let Visibility vis = self.VisOf(ctx.realmKind);
+        let ResolveCtx classCtx = ctx.WithClass(cd.name);
+        let bool stamped = IsSome(self.mangler.TryGetGenericInstance(cd.name));
+        let String prevScope = stamped ? self.diag.PushInstance(cd.name) : "";
+        let String prevInstance = self.curInstance;
+        if (stamped) { self.curInstance = cd.name; }
+
+        let List[RawFieldBlock] rawFields = new List[RawFieldBlock]();
+        let List[IrField] classFields = new List[IrField]();
+        let List[IrFunction] methods = new List[IrFunction]();
+        let List[IrOperator] operators = new List[IrOperator]();
+        let StringMap[IrExpr] fieldInits = new StringMap[IrExpr]();
+
+        let int i = 0;
+        while (i < cd.members.Length()) {
+            match (cd.members.Get(i)) {
+                case FieldsBlock(fb) { rawFields.Add(new RawFieldBlock(fb.body.c)); }
+                case FieldDecl(fd) {
+                    self.ResolveField(fd, classCtx, classFields, fieldInits);
+                }
+                case MethodDecl(md) {
+                    if (md.genericParams.Length() == 0) {
+                        methods.Add(self.ResolveMethod(cd.name, md, classCtx, lib, vis, cd.isModule));
+                    }
+                }
+                case OperatorDecl(od) {
+                    operators.Add(self.ResolveOperator(cd.name, od, classCtx, lib, vis));
+                }
+            }
+            i = i + 1;
+        }
+
+        self.WarnPartialRelationalSet(cd, ctx);
+
+        self.curInstance = prevInstance;
+        if (stamped) { self.diag.PopInstance(prevScope); }
+
+        return new IrClass(cd.name, self.mangler.Class(cd.name), lib, vis, rawFields, classFields,
+            methods, operators, self.hasInit.Has(cd.name), fieldInits, cd.isModule,
+            self.HasKeep(cd.annotations));
+    }
+
+    /*
+     * ResolveField - One field: its type, and its initialiser if it has one
+     */
+    void func ResolveField(FieldDecl fd, ResolveCtx classCtx,
+                           List[IrField] classFields, StringMap[IrExpr] fieldInits) {
+        let TypeSpec fspec = Specs.NamedAt("int", fd.span);
+        let bool known = false;
+        match (fd.type) {
+            case Some(ts) { fspec = ts; known = true; }
+            case None {
+                match (Literals.InferFieldTypeSpec(fd.init)) {
+                    case Some(ts) { fspec = ts; known = true; }
+                    case None { }
+                }
+            }
+        }
+        if (!known) {
+            self.diag.Error(Codes.CannotInfer(), classCtx.file, fd.span,
+                "cannot infer a type for field '" + fd.name + "'; only literal initializers can " +
+                "infer a field's type - give it an explicit type");
+        }
+
+        self.CheckType(Optional.Some(fspec), classCtx, fd.span, false);
+        let IrType ft = self.ResolveTypeSpec(fspec);
+
+        let Optional[IrExpr] init = Optional[IrExpr].None();
+        match (fd.init) {
+            case Some(ie) {
+                let IrExpr r = self.Coerce(self.ResolveExpr(ie, classCtx.WithStatic(false)), ft, classCtx);
+                self.CheckAssign(r, ft, "field '" + fd.name + "'", classCtx, Codes.TypeMismatch());
+                self.ForbidNestedThrows(r, classCtx, false);
+                fieldInits.Put(fd.name, r);
+                init = Optional.Some(r);
+            }
+            case None { }
+        }
+        self.WarnManagedFixedArray(ft, "field '" + fd.name + "'", classCtx, fd.span);
+        classFields.Add(new IrField(fd.name, ft, init));
+    }
+
+    /*
+     * ResolveMethod - A method's signature and body
+     */
+    IrFunction func ResolveMethod(String cls, MethodDecl md, ResolveCtx ctx, bool lib, Visibility vis, bool isModule) {
+        let bool isStatic = Mods.Has(md.modifiers, Modifiers.Static) || isModule;
+        if (!md.isThrows) { self.CheckType(md.returnType, ctx, md.span, true); }
+        self.CheckParamTypes(md.params, ctx);
+        self.CheckParams(md.params, ctx);
+
+        let IrType ret = self.ResolveType(md.returnType);
+        let String display = self.mangler.DisplayName(cls) + "." + md.name;
+        self.CheckThrowsReturn(ret, md.isThrows, display, ctx, md.span);
+
+        let List[IrParam] pars = self.ParamsToIr(md.params);
+        let String cname = self.mangler.Method(cls, md.name, md.params, self.sym.IsOverloadedMethod(cls, md.name));
+
+        let ResolveCtx mctx = ctx.WithClass(cls).WithFunc(md.name).WithStatic(isStatic).WithThrowsFunc(md.isThrows).PushScope(true);
+        if (!isStatic) { mctx.locals.Declare("self", self.t.ClassRef(cls), false); }
+        self.DeclareParams(md.params, mctx);
+
+        let Optional[IrBlock] body = Optional[IrBlock].None();
+        let Optional[String] native = Optional[String].None();
+        self.ResolveBodyOrNative(md.body, mctx, ret, ref body, ref native);
+
+        self.CheckMissingReturn(body, ret, md.isThrows, md.span, display, ctx);
+        match (body) {
+            case Some(b) {
+                self.CheckBodyQuality(b, ret, md.span, ctx, md.params, md.span);
+                self.CheckThrowsPlacement(b, mctx);
+            }
+            case None { }
+        }
+        return new IrFunction(md.name, cname, ret, pars, isStatic, md.isEntry, md.isThrows, lib,
+            vis, Optional.Some(cls), body, native, md.annotations);
+    }
+
+    /*
+     * ResolveOperator - An operator overload. Arity, return type and mutation are all constrained
+     * by the symbol, and each violation says what the symbol requires.
+     */
+    IrOperator func ResolveOperator(String cls, OperatorDecl od, ResolveCtx ctx, bool lib, Visibility vis) {
+        let bool isAs = od.op == "as";
+        let int want = OperatorRules.RequiredArity(od.op, od.params.Length());
+        if (od.params.Length() != want) {
+            self.diag.Error(Codes.WrongArgCount(), ctx.file, od.span,
+                "operator '" + od.op + "' must take exactly " + Int.ToString(want) +
+                " parameter(s), got " + Int.ToString(od.params.Length()));
+        }
+        self.CheckType(od.returnType, ctx, od.span, true);
+        self.CheckParamTypes(od.params, ctx);
+        self.CheckParams(od.params, ctx);
+
+        let bool isCmp = OperatorRules.IsComparison(od.op);
+        let bool isMutator = OperatorRules.IsMutator(od.op);
+        let TypeSpec retSpec = Specs.NamedAt(OperatorRules.DefaultReturn(od.op, cls), od.span);
+        let bool wrote = false;
+        match (od.returnType) { case Some(rs) { retSpec = rs; wrote = true; } case None { } }
+        let IrType ret = self.ResolveTypeSpec(retSpec);
+
+        let String shown = self.mangler.DisplayName(cls);
+        if (isAs && wrote && !Types.Same(ret, self.t.ClassRef(cls))) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, od.span,
+                "'as' converts its parameter to '" + shown + "' and must return '" + shown +
+                "', not '" + self.Describe(ret) + "'");
+        }
+        if ((isCmp || od.op == "!") && !self.IsBoolType(ret)) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, od.span,
+                "operator '" + od.op + "' must return 'bool', not '" + self.Describe(ret) + "'");
+        }
+        if (isMutator && !Types.IsVoid(ret)) {
+            self.diag.Error(Codes.TypeMismatch(), ctx.file, od.span,
+                "operator '" + od.op + "' mutates in place and must return 'void', not '" +
+                self.Describe(ret) + "'");
+        }
+
+        let List[IrParam] pars = self.ParamsToIr(od.params);
+        let String cname = self.mangler.Operator(cls, od.op, od.params, self.sym.IsOverloadedOperator(cls, od.op));
+
+        let ResolveCtx octx = ctx.WithClass(cls).WithFunc("op_" + Mangle.OpSuffix(od.op)).WithStatic(isAs).PushScope(true);
+        if (!isAs) { octx.locals.Declare("self", self.t.ClassRef(cls), false); }
+        self.DeclareParams(od.params, octx);
+
+        let Optional[IrBlock] body = Optional[IrBlock].None();
+        let Optional[String] native = Optional[String].None();
+        self.ResolveBodyOrNative(od.body, octx, ret, ref body, ref native);
+
+        self.CheckMissingReturn(body, ret, false, od.span, "operator " + od.op + " on " + shown, ctx);
+        match (body) {
+            case Some(b) {
+                self.CheckBodyQuality(b, ret, od.span, ctx, od.params, od.span);
+                self.CheckThrowsPlacement(b, octx);
+            }
+            case None { }
+        }
+        return new IrOperator(od.op, cname, ret, pars, cls, lib, vis, body, native, isAs);
+    }
+
+    /*
+     * ResolveFreeFunc - A free function's signature and body
+     */
+    IrFunction func ResolveFreeFunc(FuncDecl fd, ResolveCtx ctx) {
+        let bool lib = ctx.realmKind == Realm.None;
+        let Visibility vis = self.VisOf(ctx.realmKind);
+
+        if (fd.isEntry) {
+            if (fd.params.Length() > 0) {
+                self.diag.Error(Codes.BadEntrySignature(), ctx.file, fd.span,
+                    "'" + fd.name + "': an 'entry func' takes no parameters (it is invoked by the " +
+                    "runtime, never called with arguments)");
+            }
+            if (IsSome(fd.returnType)) {
+                self.diag.Error(Codes.BadEntrySignature(), ctx.file, fd.span,
+                    "'" + fd.name + "': an 'entry func' has no return value; remove the return type");
+            }
+            if (fd.isThrows) {
+                self.diag.Error(Codes.BadEntrySignature(), ctx.file, fd.span,
+                    "'" + fd.name + "': an 'entry func' cannot be 'throws' - there is no caller to " +
+                    "receive the error");
+            }
+        }
+
+        if (!fd.isThrows) { self.CheckType(fd.returnType, ctx, fd.span, true); }
+        self.CheckParamTypes(fd.params, ctx);
+        self.CheckParams(fd.params, ctx);
+
+        let IrType ret = self.ResolveType(fd.returnType);
+        self.CheckThrowsReturn(ret, fd.isThrows, fd.name, ctx, fd.span);
+        let List[IrParam] pars = self.ParamsToIr(fd.params);
+
+        let String cname = Mods.Has(fd.modifiers, Modifiers.Private)
+            ? self.mangler.PrivateFreeFunc(Mangle.FileToken(ctx.file), fd.name, fd.params,
+                  self.sym.PrivateFuncOverloads(ctx.file, fd.name).Length() > 1)
+            : self.mangler.FreeFunc(fd.name, fd.params, self.sym.IsOverloadedFunc(fd.name), fd.isEntry, false);
+
+        let ResolveCtx fctx = ctx.WithFunc(fd.name).WithStatic(true).WithThrowsFunc(fd.isThrows).PushScope(true);
+        self.DeclareParams(fd.params, fctx);
+
+        let Optional[IrBlock] body = Optional[IrBlock].None();
+        let Optional[String] native = Optional[String].None();
+        self.ResolveBodyOrNative(fd.body, fctx, ret, ref body, ref native);
+
+        self.CheckMissingReturn(body, ret, fd.isThrows, fd.span, fd.name, ctx);
+        match (body) {
+            case Some(b) {
+                self.CheckBodyQuality(b, ret, fd.span, ctx, fd.params, fd.span);
+                self.CheckThrowsPlacement(b, fctx);
+            }
+            case None { }
+        }
+        return new IrFunction(fd.name, cname, ret, pars, true, fd.isEntry, fd.isThrows, lib, vis,
+            Optional[String].None(), body, native, fd.annotations);
+    }
+
+    /*
+     * ResolveEnum - An enum's members and their values.
+     */
+    IrEnum func ResolveEnum(EnumDecl ed, ResolveCtx ctx) {
+        if (ed.members.Length() == 0) {
+            let List[String] hints = new List[String]();
+            hints.Add("an enum needs at least one member, e.g. 'enum " + ed.name + " { First }'");
+            self.diag.Error(Codes.BadDeclHeader(), ctx.file, ed.span, "enum '" + ed.name + "' declares no members", hints);
+        }
+
+        let List[IrEnumMember] members = new List[IrEnumMember]();
+        let StringSet seen = new StringSet();
+        let StringMap[int64] values = new StringMap[int64]();
+        let int64 next = 0L;
+
+        let int i = 0;
+        while (i < ed.members.Length()) {
+            let EnumMember m = ed.members.Get(i);
+            i = i + 1;
+
+            if (!seen.AddNew(m.name)) {
+                self.diag.Error(Codes.DuplicateName(), ctx.file, m.span,
+                    "enum '" + ed.name + "' already declares a member '" + m.name + "'");
+            }
+
+            let Optional[String] cval = Optional[String].None();
+            match (m.value) {
+                case Some(ve) {
+                    let int64 v = 0L;
+                    if (self.TryConstEval(ve, ed.name, values, ref v)) {
+                        cval = Optional.Some(Long.ToString(v));
+                        next = v;
+                    } else {
+                        self.diag.Error(Codes.TypeMismatch(), ctx.file, m.span,
+                            "enum '" + ed.name + "' member '" + m.name + "' must be a constant " +
+                            "integer expression (integer/char literals, earlier members, and " +
+                            "+ - * / % << >> & | ^ ~ -)");
+                    }
+                }
+                case None { }
+            }
+
+            if (next < 0L - 2147483648L || next > 2147483647L) {
+                let List[String] hints = new List[String]();
+                hints.Add("enum members are read as 'int', so this would be used as " +
+                          Long.ToString(self.Truncate(next, 32, false)));
+                hints.Add("pick a value in -2147483648 to 2147483647");
+                self.diag.Error(Codes.TypeMismatch(), ctx.file, m.span,
+                    "enum '" + self.mangler.DisplayName(ed.name) + "' member '" + m.name + "' is " +
+                    Long.ToString(next) + ", which does not fit in 'int'", hints);
+                next = 0L;
+            }
+
+            values.Put(m.name, next);
+            members.Add(new IrEnumMember(m.name, cval));
+            next = next + 1L;
+        }
+        return new IrEnum(ed.name, self.mangler.EnumName(ed.name), members);
+    }
+
+    /*
+     * TryConstEval - Folds a constant integer expression: literals, unary negate and complement,
+     * the arithmetic and bitwise operators, and EARLIER members of the enclosing enum.
+     */
+    bool func TryConstEval(Expr e, String enumName, StringMap[int64] members, ref int64 v) {
+        match (e) {
+            case IntLitExpr(il) {
+                match (Literals.ParseInt(il.value)) {
+                    case Parsed(pv, ty, ct) { v = pv; return true; }
+                    case Bad { return false; }
+                }
+            }
+            case CharLitExpr(cl) { v = cl.value as int64; return true; }
+            case IdentExpr(ie) {
+                match (members.Find(ie.name)) {
+                    case Some(mv) { v = mv; return true; }
+                    case None { return false; }
+                }
+            }
+            case MemberAccessExpr(ma) {
+                match (ma.object) {
+                    case IdentExpr(oid) {
+                        if (oid.name != enumName) { return false; }
+                        match (members.Find(ma.member)) {
+                            case Some(mv) { v = mv; return true; }
+                            case None { return false; }
+                        }
+                    }
+                    default { return false; }
+                }
+            }
+            case UnaryExpr(un) {
+                let int64 o = 0L;
+                if (!self.TryConstEval(un.operand, enumName, members, ref o)) { return false; }
+                if (un.op == UnOp.Neg) { v = 0L - o; return true; }
+                if (un.op == UnOp.BitNot) { v = ~o; return true; }
+                return false;
+            }
+            case BinExpr(be) {
+                let int64 l = 0L;
+                let int64 r = 0L;
+                if (!self.TryConstEval(be.left, enumName, members, ref l)) { return false; }
+                if (!self.TryConstEval(be.right, enumName, members, ref r)) { return false; }
+                if (be.op == BinOp.Add) { v = l + r; return true; }
+                if (be.op == BinOp.Sub) { v = l - r; return true; }
+                if (be.op == BinOp.Mul) { v = l * r; return true; }
+                if (be.op == BinOp.Div) { if (r == 0L) { return false; } v = l / r; return true; }
+                if (be.op == BinOp.Mod) { if (r == 0L) { return false; } v = l % r; return true; }
+                if (be.op == BinOp.Shl) { v = l << ((r & 63L) as int); return true; }
+                if (be.op == BinOp.Shr) { v = l >> ((r & 63L) as int); return true; }
+                if (be.op == BinOp.BitAnd) { v = l & r; return true; }
+                if (be.op == BinOp.BitOr) { v = l | r; return true; }
+                if (be.op == BinOp.BitXor) { v = l ^ r; return true; }
+                return false;
+            }
+            default { return false; }
+        }
+    }
+
+    /*
+     * UnionContains - True when a union stores another by VALUE, directly or through further unions.
+     */
+    bool func UnionContains(String from, String target, StringSet visited) {
+        if (from == target) { return true; }
+        if (!visited.AddNew(from)) { return false; }
+        match (self.sym.UnionDef(from)) {
+            case None { return false; }
+            case Some(variants) {
+                let int i = 0;
+                while (i < variants.Length()) {
+                    let List[Param] payload = variants.Get(i).variantFields;
+                    let int j = 0;
+                    while (j < payload.Length()) {
+                        match (payload.Get(j).type) {
+                            case NamedSpec(ns) {
+                                if (self.UnionContains(ns.Mangled(), target, visited)) {
+                                    return true;
+                                }
+                            }
+                            default { }
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return false;
+            }
+        }
+    }
+
+    /*
+     * ResolveUnion - A union's variants and their payload fields
+     */
+    IrUnion func ResolveUnion(UnionDecl ud, ResolveCtx ctx) {
+        let bool stamped = IsSome(self.mangler.TryGetGenericInstance(ud.name));
+        let String prevScope = stamped ? self.diag.PushInstance(ud.name) : "";
+        let String prevInstance = self.curInstance;
+        if (stamped) { self.curInstance = ud.name; }
+
+        if (ud.variants.Length() == 0) {
+            let List[String] hints = new List[String]();
+            hints.Add("a union needs at least one variant, e.g. 'union " + ud.name + " { First }'");
+            self.diag.Error(Codes.BadDeclHeader(), ctx.file, ud.span, "union '" + ud.name + "' declares no variants", hints);
+        }
+
+        let List[IrUnionVariant] variants = new List[IrUnionVariant]();
+        let StringSet seen = new StringSet();
+        let int i = 0;
+        while (i < ud.variants.Length()) {
+            let UnionVariant v = ud.variants.Get(i);
+            i = i + 1;
+
+            if (!seen.AddNew(v.name)) {
+                self.diag.Error(Codes.DuplicateName(), ctx.file, v.span,
+                    "union '" + ud.name + "' already declares a variant '" + v.name + "'");
+            }
+
+            let List[IrParam] payload = new List[IrParam]();
+            let StringSet seenFields = new StringSet();
+            let int j = 0;
+            while (j < v.variantFields.Length()) {
+                let Param f = v.variantFields.Get(j);
+                j = j + 1;
+
+                self.CheckType(Optional.Some(f.type), ctx, f.span, false);
+                let IrType ft = self.ResolveTypeSpec(f.type);
+
+                match (ft) {
+                    case IrClassRef(mcr) {
+                        if (self.sym.modules.Has(mcr.className)) {
+                            let List[String] hints = new List[String]();
+                            hints.Add("a module is a namespace for functions, not a value; it " + "cannot be stored");
+                            self.diag.Error(Codes.TypeMismatch(), ctx.file, f.span,
+                                "union variant field '" + f.name + "' has type '" +
+                                self.Describe(ft) + "', which is a module", hints);
+                        }
+                    }
+                    default { }
+                }
+
+                if (!seenFields.AddNew(f.name)) {
+                    self.diag.Error(Codes.DuplicateName(), ctx.file, f.span,
+                        "variant '" + v.name + "' already declares a field '" + f.name + "'");
+                }
+
+                match (f.type) {
+                    case NamedSpec(ns) {
+                        if (self.UnionContains(ns.Mangled(), ud.name, new StringSet())) {
+                            let List[String] hints = new List[String]();
+                            hints.Add("store a pointer, or hold it through a container such as List");
+                            self.diag.Error(Codes.TypeMismatch(), ctx.file, f.span,
+                                ns.Mangled() == ud.name
+                                    ? "variant field '" + f.name + "' has type '" +
+                                      self.mangler.DisplayName(ud.name) + "', the union being " +
+                                      "declared; a union cannot contain itself by value"
+                                    : "variant field '" + f.name + "' has type '" +
+                                      self.mangler.DisplayName(ns.Mangled()) + "', which contains '" +
+                                      self.mangler.DisplayName(ud.name) +
+                                      "' by value; the two would have no size",
+                                hints);
+                        }
+                    }
+                    default { }
+                }
+                payload.Add(new IrParam(f.name, ft, false));
+            }
+            variants.Add(new IrUnionVariant(v.name, self.mangler.UnionTag(ud.name, v.name), payload));
+        }
+
+        self.curInstance = prevInstance;
+        if (stamped) { self.diag.PopInstance(prevScope); }
+        return new IrUnion(ud.name, self.mangler.UnionName(ud.name), variants);
+    }
+
+    /*
+     * ResolveProcessState - A process's variables, and the generated function that assigns them.
+     */
+    void func ResolveProcessState(ProcessDecl pd, String procFull, ResolveCtx ctx, Visibility vis,
+                                  List[IrProcessVar] state, ref Optional[IrFunction] init) {
+        init = Optional[IrFunction].None();
+        let List[IrStmt] stores = new List[IrStmt]();
+        let StringSet seen = new StringSet();
+
+        let List[ProcessVarDecl] decls = new List[ProcessVarDecl]();
+        let List[String] writtens = new List[String]();
+        let List[IrExpr] slots = new List[IrExpr]();
+
+        let int i = 0;
+        while (i < pd.items.Length()) {
+            match (pd.items.Get(i)) {
+                case ProcessVarDecl(pv) {
+                    self.CheckType(Optional.Some(pv.type), ctx, pv.span, false);
+                    let IrType type = self.ResolveTypeSpec(pv.type);
+                    let String written = self.LastSegment(self.mangler.DisplayName(pv.name));
+
+                    if (!seen.AddNew(pv.name)) {
+                        self.diag.Error(Codes.DuplicateName(), ctx.file, pv.span,
+                            "process variable '" + written + "' is already declared in process '" +
+                            pd.name + "'");
+                    } else {
+                        let String cname = self.mangler.ProcessVar(procFull, written);
+                        let IrExpr slot = IrExpr.IrGlobal(new IrGlobal(cname, type));
+                        state.Add(new IrProcessVar(written, cname, type));
+                        self.processState.Put(pv.name, slot);
+                        self.processStateNames.AddNew(written);
+                        self.processStatePending.Put(pv.name, written);
+                        decls.Add(pv);
+                        writtens.Add(written);
+                        slots.Add(slot);
+                    }
+                }
+                default { }
+            }
+            i = i + 1;
+        }
+
+        let int d = 0;
+        while (d < decls.Length()) {
+            let ProcessVarDecl pv = decls.Get(d);
+            let IrExpr slot = slots.Get(d);
+            let String written = writtens.Get(d);
+            d = d + 1;
+
+            match (pv.init) {
+                case None {
+                    self.processStatePending.Remove(pv.name);
+                }
+                case Some(ie) {
+                    self.processStateCurrent = pv.name;
+                    let IrType slotT = Exprs2.TypeOf(slot);
+                    let ResolveCtx initCtx = ctx.WithProcessInit();
+                    let IrExpr v = self.CheckRootThrowsValue(
+                        self.ResolveExpr(ie, initCtx.WithExpected(slotT)), slotT,
+                        "process variable '" + written + "'", initCtx, pv.span);
+                    self.processStateCurrent = "";
+                    self.processStatePending.Remove(pv.name);
+                    let IrAssign st = new IrAssign(slot, AssignOp.Assign, v);
+                    st.span = pv.span;
+                    stores.Add(IrStmt.IrAssign(st));
+                }
+            }
+        }
+
+        if (stores.Length() == 0) { return; }
+        let IrBlock body = new IrBlock(stores);
+        init = Optional.Some(new IrFunction(procFull + "__state_init",
+            self.mangler.ProcessStateInit(procFull), self.t.Void(), new List[IrParam](),
+            true, false, false, false, vis, Optional[String].None(), Optional.Some(body),
+            Optional[String].None(), new List[Annotation]()));
+    }
+
+    /*
+     * ResolveProcess - A process: its shared variables, its threads, and whatever else it declares
+     */
+    IrProcess func ResolveProcess(ProcessDecl pd, ResolveCtx ctx, IrModule mod) {
+        let Visibility vis = self.VisOf(ctx.realmKind);
+        let String procFull = NameOfRealm(ctx.realmKind) + "_" + pd.name;
+
+        let List[IrProcessVar] state = new List[IrProcessVar]();
+        let Optional[IrFunction] stateInit = Optional[IrFunction].None();
+        self.ResolveProcessState(pd, procFull, ctx, vis, state, ref stateInit);
+
+        let List[IrThread] threads = new List[IrThread]();
+        let StringSet seenThreads = new StringSet();
+        let int i = 0;
+        while (i < pd.threads.Length()) {
+            let ThreadDecl td = pd.threads.Get(i);
+            i = i + 1;
+
+            match (td.mode) {
+                case Some(m) {
+                    self.diag.Error(Codes.ThreadModeNotAllowed(), ctx.file, td.span,
+                        "thread '" + td.name + "' has explicit mode '" + m +
+                        "'; threads do not support 'foreground' or 'background' modifiers");
+                }
+                case None { }
+            }
+            if (!seenThreads.AddNew(td.name)) {
+                self.diag.Error(Codes.DuplicateName(), ctx.file, td.span,
+                    "thread '" + td.name + "' is already declared in process '" + pd.name + "'");
+            }
+            let String tFull = NameOfRealm(ctx.realmKind) + "_" + pd.name + "_" + td.name;
+            threads.Add(new IrThread(td.name, tFull, Optional.Some(self.ResolveThreadEntry(tFull, td.entryFunc, ctx, vis))));
+        }
+
+        let int j = 0;
+        while (j < pd.items.Length()) {
+            let TopLevel item = pd.items.Get(j);
+            j = j + 1;
+            match (item) {
+                case ProcessVarDecl(pv) { continue; }
+                case FuncDecl(ef) {
+                    if (ef.isEntry) {
+                        let List[String] hints = new List[String]();
+                        hints.Add("a process's entry points are its threads; declare a 'thread' " +
+                                  "instead, or move the function out of the process");
+                        self.diag.Error(Codes.EntryOutsideKernel(), ctx.file, ef.span,
+                            "'" + ef.name + "' is declared 'entry' inside process '" + pd.name + "'",
+                            hints);
+                        continue;
+                    }
+                }
+                default { }
+            }
+            self.ResolveTop(item, ctx, mod);
+        }
+
+        self.processStateNames.Clear();
+        self.processStatePending.Clear();
+
+        let IrProcess proc = new IrProcess(pd.name, pd.mode, threads);
+        proc.state = state;
+        proc.stateInit = stateInit;
+        return proc;
+    }
+
+    /*
+     * ResolveThreadEntry - A thread's entry function. The runtime dispatches it through a fixed
+     * void(*)(void*) ABI, so it takes no parameters and returns nothing.
+     */
+    IrFunction func ResolveThreadEntry(String fullName, EntryFuncDecl ef, ResolveCtx ctx, Visibility vis) {
+        self.CheckParamTypes(ef.params, ctx);
+        self.CheckParams(ef.params, ctx);
+        let List[IrParam] pars = self.ParamsToIr(ef.params);
+
+        let ResolveCtx fctx = ctx.WithStatic(true).PushScope(true);
+        self.DeclareParams(ef.params, fctx);
+        let IrBlock body = self.ResolveBlock(ef.body, fctx, self.t.Void());
+        self.CheckBodyQuality(body, self.t.Void(), ef.span, ctx, ef.params, ef.span);
+        self.CheckThrowsPlacement(body, fctx);
+
+        return new IrFunction(fullName, Mangle.ThreadEntry(fullName), self.t.Void(), pars,
+            true, true, false, false, vis, Optional[String].None(), Optional.Some(body),
+            Optional[String].None(), new List[Annotation]());
+    }
+
+    /*
+     * Resolve - Every program in the build, resolved into one typed IrModule.
+     */
+    public IrModule func Resolve(List[ProgramFile] programs) {
+        let IrModule mod = new IrModule(new List[IrNativeBlock](), new List[IrNativeType](),
+            new List[IrClass](), new List[IrFunction](), new List[IrProcess](), self.arrays,
+            new List[IrEnum](), self.sym, self.funcPtrTypes, new List[IrUnion]());
+
+        let int i = 0;
+        while (i < programs.Length()) {
+            self.CollectFuncTemplates(programs.Get(i).prog.items, Realm.None, programs.Get(i).path);
+            i = i + 1;
+        }
+
+        let int j = 0;
+        while (j < programs.Length()) {
+            let ProgramFile pf = programs.Get(j);
+            j = j + 1;
+            self.fileScope = self.VisibleTo(pf.path);
+            let ResolveCtx ctx = new ResolveCtx(pf.path);
+            let int k = 0;
+            while (k < pf.prog.items.Length()) {
+                let TopLevel item = pf.prog.items.Get(k);
+                k = k + 1;
+                self.scope = self.ScopeFor(item, pf.path);
+                self.ResolveTop(item, ctx, mod);
+            }
+            self.scope = self.fileScope;
+        }
+
+        self.DrainGenericInstances(mod);
+        return mod;
+    }
+
+    /*
+     * VisibleTo - The modules a file can see: itself plus the transitive closure of its imports
+     */
+    StringSet func VisibleTo(String file) {
+        match (self.visible.Find(file)) {
+            case Some(v) { return v; }
+            case None {
+                let StringSet own = new StringSet();
+                own.AddNew(file);
+                return own;
+            }
+        }
+    }
+
+    /*
+     * ScopeFor - The module scope a top-level item resolves under.
+     */
+    StringSet func ScopeFor(TopLevel item, String file) {
+        let String name = "";
+        match (item) {
+            case ClassDecl(cd) { name = cd.name; }
+            case UnionDecl(ud) { name = ud.name; }
+            default { }
+        }
+        if (name.Length() == 0) { return self.fileScope; }
+
+        match (self.seedScopes.Find(name)) {
+            case Some(seeded) { return self.InstanceScope(file, seeded); }
+            case None { }
+        }
+        match (self.genericRequestFile.Find(name)) {
+            case None { return self.fileScope; }
+            case Some(requester) { return self.InstanceScope(file, self.VisibleTo(requester)); }
+        }
+    }
+
+    /*
+     * InstanceScope - The scope a stamped instance resolves under: the file it is emitted into,
+     * widened by whatever the file that named the type arguments could see.
+     */
+    StringSet func InstanceScope(String templateFile, StringSet requestScope) {
+        let StringSet baseScope = self.VisibleTo(templateFile);
+        if (baseScope == requestScope) { return baseScope; }
+
+        let StringSet widened = new StringSet();
+        let List[String] b = baseScope.ToList();
+        let int i = 0;
+        while (i < b.Length()) { widened.AddNew(b.Get(i)); i = i + 1; }
+        let List[String] r = requestScope.ToList();
+        let int j = 0;
+        while (j < r.Length()) { widened.AddNew(r.Get(j)); j = j + 1; }
+        return widened;
+    }
+
+    /*
+     * CollectFuncTemplates - Registers every generic function and method for on-demand stamping
+     */
+    void func CollectFuncTemplates(List[TopLevel] items, Realm r, String file) {
+        let int i = 0;
+        while (i < items.Length()) {
+            match (items.Get(i)) {
+                case FuncDecl(fd) {
+                    if (fd.genericParams.Length() > 0) {
+                        let List[FuncTemplate] bucket = new List[FuncTemplate]();
+                        match (self.funcTemplates.Find(fd.name)) {
+                            case Some(b) { bucket = b; }
+                            case None { self.funcTemplates.Put(fd.name, bucket); }
+                        }
+                        bucket.Add(new FuncTemplate(fd, file, r, Mods.Has(fd.modifiers, Modifiers.Private)));
+                    }
+                }
+                case ContextDecl(cd) { self.CollectFuncTemplates(cd.items, cd.kind, file); }
+                case ProcessDecl(pd) { self.CollectFuncTemplates(pd.items, r, file); }
+                case ClassDecl(cls) {
+                    let int m = 0;
+                    while (m < cls.members.Length()) {
+                        match (cls.members.Get(m)) {
+                            case MethodDecl(md) {
+                                if (md.genericParams.Length() > 0) {
+                                    self.methodTemplates.Put(MemberKey(cls.name, md.name), new MethodTemplate(md, file, r));
+                                }
+                            }
+                            default { }
+                        }
+                        m = m + 1;
+                    }
+                }
+                default { }
+            }
+            i = i + 1;
+        }
+    }
+
+    /*
+     * ResolveTop - One top-level declaration, adding whatever it produces to the module
+     */
+    void func ResolveTop(TopLevel item, ResolveCtx ctx, IrModule mod) {
+        match (item) {
+            case ImportDecl(x) { }
+            case ExternFuncDecl(x) { }
+
+            case EnvironmentDecl(ed) {
+                if (ctx.realmKind != Realm.None) {
+                    self.diag.Error(Codes.MisplacedEnvironment(), ctx.file, ed.span,
+                        "an '@environment' declaration is only valid at the top level of a file, " +
+                        "not inside a context block");
+                }
+            }
+
+            case NativeBlock(nb) { mod.nativeBlocks.Add(self.ResolveNativeBlock(nb, ctx)); }
+
+            case ClassDecl(cd) { mod.classes.Add(self.ResolveClass(cd, ctx)); }
+
+            case ContextDecl(cdecl) {
+                let ResolveCtx inner = ctx.WithRealm(cdecl.kind);
+                let int i = 0;
+                while (i < cdecl.items.Length()) {
+                    self.ResolveTop(cdecl.items.Get(i), inner, mod);
+                    i = i + 1;
+                }
+            }
+
+            case FuncDecl(fd) {
+                if (fd.genericParams.Length() == 0) {
+                    mod.freeFunctions.Add(self.ResolveFreeFunc(fd, ctx));
+                }
+            }
+
+            case NativeTypeDecl(nd) {
+                mod.nativeTypes.Add(new IrNativeType(nd.name, self.mangler.Class(nd.name), nd.cBody, self.VisOf(ctx.realmKind)));
+            }
+            case EnumDecl(ed) { mod.enums.Add(self.ResolveEnum(ed, ctx)); }
+            case UnionDecl(ud) { mod.unions.Add(self.ResolveUnion(ud, ctx)); }
+            case ProcessDecl(pd) { mod.processes.Add(self.ResolveProcess(pd, ctx, mod)); }
+            default { }
+        }
+    }
+
+    /*
+     * ResolveNativeBlock - A native block's section and visibility, decided by its @preamble
+     */
+    IrNativeBlock func ResolveNativeBlock(NativeBlock nb, ResolveCtx ctx) {
+        let List[PreambleAnnotation] preambles = new List[PreambleAnnotation]();
+        let int i = 0;
+        while (i < nb.annotations.Length()) {
+            match (nb.annotations.Get(i)) {
+                case KeepAnnotation(k) {
+                    self.diag.Error(Codes.WrongAnnotationKind(), ctx.file, nb.span,
+                        "'@keep' is not valid on a native block; use it on a free function");
+                }
+                case PreambleAnnotation(pa) { preambles.Add(pa); }
+                default { }
+            }
+            i = i + 1;
+        }
+        if (preambles.Length() > 1) {
+            self.diag.Error(Codes.WrongAnnotationKind(), ctx.file, nb.span,
+                "a native block can carry only one '@preamble'; remove the extra one(s)");
+        }
+
+        let NativeSection section = NativeSection.Types;
+        let Visibility vis = self.VisOf(ctx.realmKind);
+        if (preambles.Length() > 0) {
+            let String target = preambles.Get(0).target;
+            if (target == "boot") { section = NativeSection.Boot; vis = Visibility.Kernel; }
+            else if (target == "kernel") { section = NativeSection.Preamble; vis = Visibility.Kernel; }
+            else if (target == "user") { section = NativeSection.Preamble; vis = Visibility.User; }
+            else {
+                self.diag.Error(Codes.UnknownPreambleTarget(), ctx.file, nb.span,
+                    "unknown @preamble target '" + target +
+                    "'; expected 'boot', 'kernel', or 'user'");
+                section = NativeSection.Preamble;
+                vis = Visibility.Shared;
+            }
+        }
+        return new IrNativeBlock(nb.body.c, vis, section);
+    }
+
+    /*
+     * DrainGenericInstances - Stamps every instantiation the main pass asked for.
+     */
+    void func DrainGenericInstances(IrModule mod) {
+        while (self.genericQueue.Length() > 0 || self.genericMethodQueue.Length() > 0) {
+            while (self.genericQueue.Length() > 0) {
+                let GenericJob job = self.genericQueue.Get(0);
+                self.genericQueue.RemoveAt(0);
+                self.StampFunction(job, mod);
+            }
+            while (self.genericMethodQueue.Length() > 0) {
+                let GenericMethodJob job = self.genericMethodQueue.Get(0);
+                self.genericMethodQueue.RemoveAt(0);
+                self.StampMethod(job, mod);
+            }
+        }
+    }
+
+    /*
+     * StampFunction - One generic free-function instance
+     */
+    void func StampFunction(GenericJob job, IrModule mod) {
+        let SubstitutionContext sctx = self.SubCtxOf(job.binds);
+        let Optional[TypeSpec] instRet = SubOptType(job.decl.returnType, sctx);
+        if (job.decl.isThrows) { self.sym.RegisterThrows(instRet); }
+
+        let FuncDecl inst = new FuncDecl(job.decl.modifiers, job.decl.annotations, instRet,
+            job.mangled, new List[String](), SubParams(job.decl.params, sctx), job.decl.isEntry,
+            job.decl.isThrows, SubBody(job.decl.body, sctx), job.decl.span);
+
+        self.scope = self.InstanceScope(job.file, job.requestScope);
+        let ResolveCtx ctx = new ResolveCtx(job.file).WithRealm(job.realmKind);
+        mod.freeFunctions.Add(self.ResolveFreeFunc(inst, ctx));
+    }
+
+    /*
+     * StampMethod - One generic method instance, appended to the class it belongs to
+     */
+    void func StampMethod(GenericMethodJob job, IrModule mod) {
+        let SubstitutionContext sctx = self.SubCtxOf(job.binds);
+        let Optional[TypeSpec] instRet = SubOptType(job.decl.returnType, sctx);
+        if (job.decl.isThrows) { self.sym.RegisterThrows(instRet); }
+
+        let MethodDecl inst = new MethodDecl(job.decl.modifiers, job.decl.annotations, instRet,
+            job.mangled, new List[String](), SubParams(job.decl.params, sctx), job.decl.isEntry,
+            job.decl.isThrows, SubBody(job.decl.body, sctx), job.decl.span);
+
+        self.scope = self.InstanceScope(job.file, job.requestScope);
+        let ResolveCtx ctx = new ResolveCtx(job.file).WithRealm(job.realmKind);
+        let bool isModule = self.sym.modules.Has(job.owner);
+        let bool lib = job.realmKind == Realm.None;
+        let IrFunction fn = self.ResolveMethod(job.owner, inst, ctx.WithClass(job.owner), lib, self.VisOf(job.realmKind), isModule);
+
+        let int i = 0;
+        while (i < mod.classes.Length()) {
+            if (mod.classes.Get(i).name == job.owner) {
+                mod.classes.Get(i).methods.Add(fn);
+                return;
+            }
+            i = i + 1;
+        }
+    }
 }
+
+/*
+ * A plain "did we see one" flag, for the walks that only answer yes or no
+ */
+class FoundFlag {
+    public bool found;
+    func _init() { self.found = false; }
+}
+
+/*
+ * FindNativeStmt - Sets the flag on reaching a raw C statement
+ */
+bool func FindNativeStmt(IrWalk[FoundFlag] w, IrStmt s) {
+    match (s) { case IrNativeStmt(n) { w.state.found = true; } default { } }
+    return true;
+}
+
+/*
+ * What CheckBodyQuality collects in one pass: every local declared, every name read, and whether
+ * the body contains raw C - which makes the other two unreliable and turns the warnings off.
+ */
+class BodyQuality {
+    public List[String] declNames;
+    public List[TextSpan] declSpans;
+    public StringSet used;
+    public bool native;
+    func _init() {
+        self.declNames = new List[String]();
+        self.declSpans = new List[TextSpan]();
+        self.used = new StringSet();
+        self.native = false;
+    }
+}
+
+/*
+ * BodyQualityStmt - Records a declaration, and notices raw C
+ */
+bool func BodyQualityStmt(IrWalk[BodyQuality] w, IrStmt s) {
+    match (s) {
+        case IrDeclVar(d) {
+            w.state.declNames.Add(d.name);
+            w.state.declSpans.Add(d.span);
+        }
+        case IrNativeStmt(n) { w.state.native = true; }
+        default { }
+    }
+    return true;
+}
+
+/*
+ * BodyQualityExpr - Records a name being read
+ */
+bool func BodyQualityExpr(IrWalk[BodyQuality] w, IrExpr e) {
+    match (e) { case IrVar(v) { w.state.used.AddNew(v.name); } default { } }
+    return true;
+}
+
+/*
+ * DeliberatelyUnused - A leading underscore is the convention for a binding that exists only to
+ * satisfy a shape and is not meant to be read, so such names opt out of the unused warnings
+ */
+bool func DeliberatelyUnused(String name) {
+    return name.Length() > 0 && name.CharAt(0) == '_';
+}
+
+
+/*
+ * SameSpan - Two spans pointing at the same text.
+ */
+bool func SameSpan(TextSpan a, TextSpan b) {
+    return TS.Start(a) == TS.Start(b) && TS.Length(a) == TS.Length(b);
+}
+
+/*
+ * A flag for the walks that ask "does this subtree contain one"
+ */
+class ContainsFlag {
+    public bool found;
+    func _init() { self.found = false; }
+}
+
+/*
+ * FindAssignValue - Sets the flag on reaching an 'assign'
+ */
+bool func FindAssignValue(IrWalk[ContainsFlag] w, IrStmt s) {
+    match (s) { case IrAssignValue(x) { w.state.found = true; } default { } }
+    return true;
+}
+
+/*
+ * The direct children of one expression, gathered through the shared traversal so a newly added
+ * expression kind cannot hide a subtree from the analyses that walk children by hand.
+ */
+class ChildList {
+    public List[IrExpr] out;
+    public bool atRoot;
+    func _init() { self.out = new List[IrExpr](); self.atRoot = true; }
+}
+
+/*
+ * CollectChild - Descends through the root node, then collects each node below it without
+ * descending further. One level, which is what the callers recurse over themselves.
+ */
+bool func CollectChild(IrWalk[ChildList] w, IrExpr e) {
+    if (w.state.atRoot) { w.state.atRoot = false; return true; }
+    w.state.out.Add(e);
+    return false;
+}
+
+/*
+ * ChildExprs - The immediate sub-expressions of a node
+ */
+List[IrExpr] func ChildExprs(IrExpr e) {
+    let ChildList c = new ChildList();
+    let IrWalk[ChildList] w = new IrWalk[ChildList](c, null, CollectChild);
+    w.WalkExpr(e);
+    return c.out;
+}
+
+
+/*
+ * The whole-body backstop for throws placement.
+ */
+class ThrowsPlacement {
+    TypeResolver r;
+    String file;
+
+    func _init(TypeResolver r, String file) {
+        self.r = r;
+        self.file = file;
+    }
+
+    /*
+     * Check - Walks a resolved body, reporting every misplaced throwing call
+     */
+    public void func Check(IrBlock body) { self.WalkStmt(IrStmt.IrBlock(body)); }
+
+    /*
+     * WalkStmt - Routes the three root-position slots through WalkRoot. Everything else recurses
+     * through the shared traversal, whose expression side is this class's WalkExpr
+     */
+    void func WalkStmt(IrStmt s) {
+        match (s) {
+            case IrDeclVar(d) {
+                match (d.init) { case Some(e) { self.WalkRoot(e); } case None { } }
+                return;
+            }
+            case IrExprStmt(e) { self.WalkRoot(e.expr); return; }
+            case IrAssign(a) {
+                if (a.op == AssignOp.Assign) {
+                    self.WalkExpr(a.target);
+                    self.WalkRoot(a.value);
+                    return;
+                }
+            }
+            default { }
+        }
+        self.WalkChildren(s);
+    }
+
+    /*
+     * WalkChildren - The children of a statement, dispatched back through this class so the
+     * root/nested distinction survives the descent
+     */
+    void func WalkChildren(IrStmt s) {
+        let List[IrStmt] kids = ChildStmts(s);
+        let int i = 0;
+        while (i < kids.Length()) { self.WalkStmt(kids.Get(i)); i = i + 1; }
+        let List[IrExpr] es = RootExprs(s);
+        let int j = 0;
+        while (j < es.Length()) { self.WalkExpr(es.Get(j)); j = j + 1; }
+    }
+
+    /*
+     * WalkRoot - Visits an expression where a throwing call IS legal, then keeps walking its
+     * children, where one no longer is
+     */
+    void func WalkRoot(IrExpr e) {
+        match (e) {
+            case IrCatchCall(cc) {
+                self.WalkRoot(cc.call);
+                self.WalkStmt(IrStmt.IrBlock(cc.handler));
+                return;
+            }
+            case IrThrowsCall(tc) {
+                let int i = 0;
+                while (i < tc.args.Length()) { self.WalkExpr(tc.args.Get(i)); i = i + 1; }
+                return;
+            }
+            case IrThrowsInstanceCall(ti) {
+                self.WalkExpr(ti.recv);
+                let int i = 0;
+                while (i < ti.args.Length()) { self.WalkExpr(ti.args.Get(i)); i = i + 1; }
+                return;
+            }
+            default { }
+        }
+        self.WalkExpr(e);
+    }
+
+    /*
+     * WalkExpr - Anywhere here, a throwing call or a catch handler is misplaced
+     */
+    void func WalkExpr(IrExpr e) {
+        match (e) {
+            case IrThrowsCall(tc) {
+                self.Report(Exprs2.SpanOf(e), "throwing call cannot appear inside a larger expression", new List[String]());
+            }
+            case IrThrowsInstanceCall(ti) {
+                self.Report(Exprs2.SpanOf(e), "throwing call cannot appear inside a larger expression", new List[String]());
+            }
+            case IrCatchCall(cc) {
+                self.Report(Exprs2.SpanOf(e), self.r.CatchNotAtRoot(), self.r.CatchNotAtRootHints());
+                self.WalkStmt(IrStmt.IrBlock(cc.handler));
+                return;
+            }
+            default { }
+        }
+        let List[IrExpr] kids = ChildExprs(e);
+        let int i = 0;
+        while (i < kids.Length()) { self.WalkExpr(kids.Get(i)); i = i + 1; }
+        match (e) {
+            case IrCatchCall(cc2) { self.WalkStmt(IrStmt.IrBlock(cc2.handler)); }
+            default { }
+        }
+    }
+
+    /*
+     * Report - Reports unless the per-site check already complained at this span, which would
+     * otherwise print the same thing twice
+     */
+    void func Report(TextSpan span, String message, List[String] hints) {
+        if (self.r.AlreadyReportedThrowsAt(span)) { return; }
+        self.r.diag.Error(Codes.ThrowsOutsideTry(), self.file, span, message, hints);
+    }
+}
+
+/*
+ * Collecting the immediate children of a statement, one level deep
+ */
+class StmtKids {
+    public List[IrStmt] stmts;
+    public List[IrExpr] exprs;
+    public bool atRoot;
+    func _init() {
+        self.stmts = new List[IrStmt]();
+        self.exprs = new List[IrExpr]();
+        self.atRoot = true;
+    }
+}
+
+bool func CollectKidStmt(IrWalk[StmtKids] w, IrStmt s) {
+    if (w.state.atRoot) { w.state.atRoot = false; return true; }
+    w.state.stmts.Add(s);
+    return false;
+}
+
+bool func CollectKidExpr(IrWalk[StmtKids] w, IrExpr e) {
+    w.state.exprs.Add(e);
+    return false;
+}
+
+/*
+ * ChildStmts - The immediate child statements of a statement
+ */
+List[IrStmt] func ChildStmts(IrStmt s) {
+    let StmtKids k = new StmtKids();
+    let IrWalk[StmtKids] w = new IrWalk[StmtKids](k, CollectKidStmt, CollectKidExpr);
+    w.WalkStmt(s);
+    return k.stmts;
+}
+
+/*
+ * RootExprs - The expressions a statement holds directly
+ */
+List[IrExpr] func RootExprs(IrStmt s) {
+    let StmtKids k = new StmtKids();
+    let IrWalk[StmtKids] w = new IrWalk[StmtKids](k, CollectKidStmt, CollectKidExpr);
+    w.WalkStmt(s);
+    return k.exprs;
+}
+
+/*
+ * Walks a body in EXECUTION ORDER, tracking which uninitialised locals have been stored into and
+ * reporting a read of one that has not.
+ */
+class DefiniteAssignment {
+    StringMap[TextSpan] pending;
+    StringSet assigned;
+
+    public List[String] foundNames;
+    public List[TextSpan] foundSpans;
+
+    func _init() {
+        self.pending = new StringMap[TextSpan]();
+        self.assigned = new StringSet();
+        self.foundNames = new List[String]();
+        self.foundSpans = new List[TextSpan]();
+    }
+
+    public void func Run(IrBlock body) { self.WalkStmt(IrStmt.IrBlock(body)); }
+
+    /*
+     * PreAssign - Marks every variable a subtree stores into, without walking its reads.
+     */
+    void func PreAssign(IrStmt s) {
+        let StoreFinder f = new StoreFinder();
+        let IrWalk[StoreFinder] w = new IrWalk[StoreFinder](f, FindStoreStmt, FindStoreExpr);
+        w.WalkStmt(s);
+        let List[String] names = f.stored.ToList();
+        let int i = 0;
+        while (i < names.Length()) { self.assigned.AddNew(names.Get(i)); i = i + 1; }
+    }
+
+    void func PreAssignOpt(Optional[IrBlock] b) {
+        match (b) { case Some(x) { self.PreAssign(IrStmt.IrBlock(x)); } case None { } }
+    }
+
+    /*
+     * WalkStmt - One statement, in execution order
+     */
+    void func WalkStmt(IrStmt s) {
+        match (s) {
+            case IrBlock(b) {
+                let int i = 0;
+                while (i < b.stmts.Length()) { self.WalkStmt(b.stmts.Get(i)); i = i + 1; }
+            }
+            case IrUnsafeBlock(u) { self.WalkStmt(IrStmt.IrBlock(u.body)); }
+            case IrDeclVar(d) {
+                match (d.init) {
+                    case Some(e) { self.WalkExpr(e); self.assigned.AddNew(d.name); }
+                    case None {
+                        match (d.type) {
+                            case IrPrimType(p) { self.pending.Put(d.name, d.span); }
+                            default { }
+                        }
+                    }
+                }
+            }
+            case IrAssign(a) {
+                self.WalkExpr(a.value);
+                if (a.op != AssignOp.Assign) { self.WalkExpr(a.target); }
+                match (a.target) {
+                    case IrVar(v) { self.assigned.AddNew(v.name); }
+                    default { self.WalkExpr(a.target); }
+                }
+            }
+            case IrIf(i) {
+                self.WalkExpr(i.cond);
+                self.PreAssign(IrStmt.IrBlock(i.then));
+                self.PreAssignOpt(i.otherwise);
+                self.WalkStmt(IrStmt.IrBlock(i.then));
+                match (i.otherwise) { case Some(e) { self.WalkStmt(IrStmt.IrBlock(e)); } case None { } }
+            }
+            case IrWhile(w) {
+                self.PreAssign(IrStmt.IrBlock(w.body));
+                self.WalkExpr(w.cond);
+                self.WalkStmt(IrStmt.IrBlock(w.body));
+            }
+            case IrFor(f) {
+                match (f.init) { case Some(x) { self.WalkStmt(x); } case None { } }
+                self.PreAssign(IrStmt.IrBlock(f.body));
+                match (f.step) { case Some(x) { self.PreAssign(x); } case None { } }
+                match (f.cond) { case Some(c) { self.WalkExpr(c); } case None { } }
+                self.WalkStmt(IrStmt.IrBlock(f.body));
+                match (f.step) { case Some(x) { self.WalkStmt(x); } case None { } }
+            }
+            case IrForIn(fi) {
+                self.WalkExpr(fi.collection);
+                self.assigned.AddNew(fi.varName);
+                self.PreAssign(IrStmt.IrBlock(fi.body));
+                self.WalkStmt(IrStmt.IrBlock(fi.body));
+            }
+            case IrTryCatch(t) {
+                self.PreAssign(IrStmt.IrBlock(t.tryBlock));
+                self.PreAssign(IrStmt.IrBlock(t.catchBlock));
+                self.WalkStmt(IrStmt.IrBlock(t.tryBlock));
+                self.WalkStmt(IrStmt.IrBlock(t.catchBlock));
+            }
+            case IrSwitch(sw) {
+                self.WalkExpr(sw.scrutinee);
+                let int i = 0;
+                while (i < sw.cases.Length()) {
+                    self.PreAssign(IrStmt.IrBlock(sw.cases.Get(i).body));
+                    i = i + 1;
+                }
+                self.PreAssignOpt(sw.otherwise);
+                let int j = 0;
+                while (j < sw.cases.Length()) {
+                    self.WalkStmt(IrStmt.IrBlock(sw.cases.Get(j).body));
+                    j = j + 1;
+                }
+                match (sw.otherwise) { case Some(d) { self.WalkStmt(IrStmt.IrBlock(d)); } case None { } }
+            }
+            case IrMatch(m) {
+                self.WalkExpr(m.scrutinee);
+                let int i = 0;
+                while (i < m.cases.Length()) {
+                    self.PreAssign(IrStmt.IrBlock(m.cases.Get(i).body));
+                    i = i + 1;
+                }
+                self.PreAssignOpt(m.otherwise);
+                let int j = 0;
+                while (j < m.cases.Length()) {
+                    let IrMatchCase c = m.cases.Get(j);
+                    let int k = 0;
+                    while (k < c.binds.Length()) {
+                        self.assigned.AddNew(c.binds.Get(k).bindName);
+                        k = k + 1;
+                    }
+                    self.WalkStmt(IrStmt.IrBlock(c.body));
+                    j = j + 1;
+                }
+                match (m.otherwise) { case Some(d) { self.WalkStmt(IrStmt.IrBlock(d)); } case None { } }
+            }
+            case IrDefer(d2) { self.PreAssign(d2.action); }
+            case IrReturn(r) { match (r.value) { case Some(v) { self.WalkExpr(v); } case None { } } }
+            case IrExprStmt(es) { self.WalkExpr(es.expr); }
+            case IrAssignValue(av) { self.WalkExpr(av.value); }
+            case IrNativeStmt(n) {
+                let List[String] keys = self.pending.Keys();
+                let int i = 0;
+                while (i < keys.Length()) { self.assigned.AddNew(keys.Get(i)); i = i + 1; }
+            }
+            default { }
+        }
+    }
+
+    /*
+     * WalkExpr - One expression, reporting the first read of a variable nothing has stored into
+     */
+    void func WalkExpr(IrExpr e) {
+        match (e) {
+            case IrVar(v) {
+                match (self.pending.Find(v.name)) {
+                    case Some(declSpan) {
+                        if (!self.assigned.Has(v.name)) {
+                            self.foundNames.Add(v.name);
+                            self.foundSpans.Add(TS.IsNone(v.span) ? declSpan : v.span);
+                            self.assigned.AddNew(v.name);
+                        }
+                    }
+                    case None { }
+                }
+                return;
+            }
+            case IrAddrOf(a) {
+                match (a.target) {
+                    case IrVar(av) { self.assigned.AddNew(av.name); return; }
+                    default { }
+                }
+            }
+            case IrCatchCall(cc) {
+                self.WalkExpr(cc.call);
+                self.PreAssign(IrStmt.IrBlock(cc.handler));
+                self.WalkStmt(IrStmt.IrBlock(cc.handler));
+                return;
+            }
+            default { }
+        }
+        let List[IrExpr] kids = ChildExprs(e);
+        let int i = 0;
+        while (i < kids.Length()) { self.WalkExpr(kids.Get(i)); i = i + 1; }
+    }
+}
+
+/*
+ * Every variable a subtree stores into: by assignment, by for-in binding, by an initialised
+ * declaration, or by having its address taken
+ */
+class StoreFinder {
+    public StringSet stored;
+    func _init() { self.stored = new StringSet(); }
+}
+
+bool func FindStoreStmt(IrWalk[StoreFinder] w, IrStmt s) {
+    match (s) {
+        case IrAssign(a) {
+            match (a.target) { case IrVar(v) { w.state.stored.AddNew(v.name); } default { } }
+        }
+        case IrForIn(fi) { w.state.stored.AddNew(fi.varName); }
+        case IrDeclVar(d) {
+            match (d.init) { case Some(x) { w.state.stored.AddNew(d.name); } case None { } }
+        }
+        case IrNativeStmt(n) { w.state.stored.AddNew("*"); }
+        default { }
+    }
+    return true;
+}
+
+bool func FindStoreExpr(IrWalk[StoreFinder] w, IrExpr e) {
+    match (e) {
+        case IrAddrOf(a) {
+            match (a.target) { case IrVar(v) { w.state.stored.AddNew(v.name); } default { } }
+        }
+        default { }
+    }
+    return true;
+}
+
+
+/*
+ * Finds the first expression in an unsafe block that ALLOCATES a managed value: an interpolation,
+ * a 'new', or a call handing one back.
+ */
+class UnsafeAlloc {
+    TypeResolver r;
+    public String retain;
+    public String release;
+    public Optional[IrExpr] found;
+    public bool handManaged;
+
+    // The value the current statement owns, which is therefore not a leaked temporary
+    Optional[IrExpr] owned;
+
+    func _init(TypeResolver r) {
+        self.r = r;
+        self.retain = "";
+        self.release = "";
+        self.found = Optional[IrExpr].None();
+        self.handManaged = false;
+        self.owned = Optional[IrExpr].None();
+    }
+
+    public void func Run(IrBlock body) {
+        let IrWalk[UnsafeAlloc] w = new IrWalk[UnsafeAlloc](self, UnsafeAllocStmt, UnsafeAllocExpr);
+        w.WalkStmt(IrStmt.IrBlock(body));
+    }
+
+    /*
+     * Owns - True when this is the very expression the current statement binds or returns
+     */
+    public bool func Owns(IrExpr e) {
+        match (self.owned) { case Some(o) { return SameIrExpr(o, e); } case None { return false; } }
+    }
+
+    public void func SetOwned(Optional[IrExpr] e) { self.owned = e; }
+
+    /*
+     * IsArcCall - True for a call to the retain/release intrinsics, or to a union's generated
+     * retain/release, which is the same thing for a union payload
+     */
+    public bool func IsArcCall(IrStaticCall sc) {
+        if (sc.cName == self.retain || sc.cName == self.release) { return true; }
+        if (sc.args.Length() != 1) { return false; }
+        match (Exprs2.TypeOf(sc.args.Get(0))) {
+            case IrUnionType(ut) {
+                return sc.cName == self.r.mangler.UnionRetain(ut.name) || sc.cName == self.r.mangler.UnionRelease(ut.name);
+            }
+            default { return false; }
+        }
+    }
+
+    /*
+     * Allocates - True for the expression shapes that hand back a fresh managed value
+     */
+    public bool func Allocates(IrExpr e) {
+        match (e) {
+            case IrInterp(x) { return true; }
+            case IrNew(x) { return true; }
+            case IrNewInit(x) { return true; }
+            case IrStaticCall(x) { return true; }
+            case IrInstanceCall(x) { return true; }
+            case IrThrowsCall(x) { return true; }
+            case IrThrowsInstanceCall(x) { return true; }
+            case IrIndirectCall(x) { return true; }
+            default { return false; }
+        }
+    }
+
+    public bool func IsManaged(IrType ty) { return self.r.IsManagedRef(ty); }
+    public void func SetFound(IrExpr e) { self.found = Optional.Some(e); }
+    public bool func HasFound() { return IsSome(self.found); }
+    public void func SetHandManaged() { self.handManaged = true; }
+}
+
+/*
+ * UnsafeAllocStmt - Records what the current statement owns, and stops at a nested unsafe block,
+ * whose own resolution already warned about it
+ */
+bool func UnsafeAllocStmt(IrWalk[UnsafeAlloc] w, IrStmt s) {
+    match (s) { case IrUnsafeBlock(u) { return false; } default { } }
+    match (s) {
+        case IrDeclVar(d) { w.state.SetOwned(d.init); }
+        case IrReturn(r) { w.state.SetOwned(r.value); }
+        default { w.state.SetOwned(Optional[IrExpr].None()); }
+    }
+    return true;
+}
+
+/*
+ * UnsafeAllocExpr - Notices hand counting, and the first unowned managed allocation
+ */
+bool func UnsafeAllocExpr(IrWalk[UnsafeAlloc] w, IrExpr e) {
+    match (e) {
+        case IrStaticCall(sc) { if (w.state.IsArcCall(sc)) { w.state.SetHandManaged(); } }
+        default { }
+    }
+    if (!w.state.HasFound() && !w.state.Owns(e) && w.state.Allocates(e) &&
+        w.state.IsManaged(Exprs2.TypeOf(e))) {
+        w.state.SetFound(e);
+    }
+    return true;
+}
+
+/*
+ * SameIrExpr - Reference identity over IR expressions, standing in for C#'s ReferenceEquals.
+ */
+bool func SameIrExpr(IrExpr a, IrExpr b) { return a == b; }
