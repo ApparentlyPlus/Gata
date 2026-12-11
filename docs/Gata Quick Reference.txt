@@ -2287,8 +2287,8 @@ G009 argument type mismatch
 G010 return type mismatch
 G011 `new` on something that is not a class
 G012 indexing something that cannot be indexed
-G013 static member reached through an instance
-G014 instance member reached through the type
+G013 instance member reached through the type
+G014 static member reached through an instance
 G015 ambiguous overload
 G016 no matching overload
 G017 unknown @intrinsic role or @builtin slot

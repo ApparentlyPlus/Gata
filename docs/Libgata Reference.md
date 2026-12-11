@@ -90,7 +90,8 @@ Reaching these links the matching GatOS subsystem into the image. Everything els
 
 | File | Imports |
 |---|---|
-| `Char.g`, `Mem.g`, `Optional.g`, `Result.g`, `Runtime.g`, `Span.g`, `Sync.g`, `Sys.g`, `Time.g` | — |
+| `Char.g`, `Mem.g`, `Optional.g`, `Result.g`, `Runtime.g`, `Sync.g`, `Sys.g`, `Time.g` | — |
+| `Span.g` | `Runtime` |
 | `Args.g`, `Format.g`, `Hash.g` | `String` |
 | `Algorithms.g` | `List`, `Span` |
 | `Math.g` | `Algorithms` |
@@ -492,7 +493,7 @@ Output is batched: one `Print()` is one write through the floor.
 
 **`Print()`**: Write *s* with no trailing newline.
 
-**`PrintLine()`**: `Print()` then `NewLine()`. Two writes.
+**`PrintLine()`**: *s* followed by a newline, copied into one buffer so the pair goes out as a single write. A null *s* prints just the newline.
 
 **`Clear()`**: Blank the screen.
 
@@ -1152,7 +1153,7 @@ public void func PrintBanner()
 
 ### DESCRIPTION
 
-**`PrintBanner()`**: Print the centred GatOS startup banner, sized to `Console.Width()`, finishing with a full-width horizontal rule. This is what `appa new` puts in a fresh kernel entry point.
+**`PrintBanner()`**: Print the centred GatOS startup banner, sized to `Console.Width()`: the GatOS logo beside the wordmark when the console is at least 109 columns wide (the wordmark alone otherwise), then the kernel version and credits, finishing with a full-width horizontal rule. It matches the banner GatOS prints at boot. This is what `appa new` puts in a fresh kernel entry point.
 
 ### NOTES
 

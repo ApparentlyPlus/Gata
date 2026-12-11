@@ -54,7 +54,7 @@ You do not need to have written an operating system. The kernel-specific ideas a
 
 ## What you should know going in
 
-`appa` is a transpiler. Your Gata compiles to plain C, which is wired into the GatOS source and handed to GCC. You can read that C at any point (Chapter 3), and doing so once is worth the ten minutes.
+`appa` is a transpiler. Your Gata compiles to plain C, which is wired into the GatOS source and handed to GCC. You can read that C at any point (Chapter 2), and doing so once is worth the ten minutes.
 
 The other thing to know up front is what Gata can and cannot reach — because the answer is structural, and it explains a gap you will hit early.
 

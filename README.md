@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#license"><img src="https://img.shields.io/badge/License-Custom-red.svg" alt="License: Custom"></a>
   <img src="https://img.shields.io/badge/libgata-27%20modules-00e676" alt="libgata: 27 modules">
-  <img src="https://img.shields.io/badge/extension-v2.3.0-1263cf" alt="Extension v2.3.0">
+  <img src="https://img.shields.io/badge/extension-v2.3.2-1263cf" alt="Extension v2.3.2">
   <img src="https://img.shields.io/badge/compiler-appa-fe7648" alt="Compiler: appa">
   <img src="https://img.shields.io/badge/targets-GatOS%20%7C%20Hosted-ffd35c" alt="Targets: GatOS | Hosted">
 </p>
@@ -133,15 +133,16 @@ Yes.
 
 ## What's in This Repository
 
-This repo exists to maintain the things that make up Gata *as a language*, separately from the compiler that implements it. Five things live here:
+This repo exists to maintain the things that make up Gata *as a language*, separately from the compiler that implements it. Six things live here:
 
 | Directory | What it holds |
 |---|---|
-| **[`libgata/`](libgata/)** | The standard library. 27 modules, roughly 7,300 lines, written in ordinary Gata with no privileges the language itself does not have. |
+| **[`libgata/`](libgata/)** | The standard library. 27 modules, roughly 7,200 lines, written in ordinary Gata with no privileges the language itself does not have. |
 | **[`docs/`](docs/)** | [The Gata Programming Language](docs/The%20Gata%20Programming%20Language.md), the book, plus the [Gata Quick Reference](docs/Gata%20Quick%20Reference.txt) and the [Libgata Reference](docs/Libgata%20Reference.md), the standard library's manual pages. |
 | **[`envs/`](envs/)** | The environment files: the binding layer between Gata and whatever sits underneath it, one per target. |
 | **[`editors/vscode/`](editors/vscode/)** | The VS Code extension: syntax and semantic highlighting, live diagnostics, hovers, outline and completion. |
-| **[`examples/`](examples/)** | Complete example projects and standalone snippets. |
+| **[`examples/`](examples/)** | Complete example projects. |
+| **[`selfhost/`](selfhost/)** | Appa itself, ported to Gata as a demonstration. A pinned port of Appa 2.2.0 that emits the same C as the real compiler; see its [README](selfhost/README.md). |
 
 Everything here is consumed by `appa`. `appa install` downloads `libgata/` and `envs/` and puts them where the compiler expects them; `appa new` scaffolds a project around them. That is the intended relationship: you install the compiler, and this repository comes along for the ride.
 
@@ -185,7 +186,7 @@ myos/
 ```
 
 > [!TIP]
-> If you just want to read Gata instead of running it, you need nothing installed at all. The book and the [examples](#examples) are plain text, and every code sample in the book is compiled by Appa's test suite, so what you read is what compiles.
+> If you just want to read Gata instead of running it, you need nothing installed at all. The book and the [examples](#examples) are plain text, and every code sample in the book is run through Appa's parser by its test suite, so what you read is valid Gata.
 
 
 ## The Standard Library
@@ -227,7 +228,7 @@ Three documents, and they do different jobs:
 
 The book is the thing to read. It explains the reasoning wherever something is missing or behaves differently from the language you came from, because "that seems like an oversight" and "that is load-bearing" look identical from the outside. The quick reference is the thing to keep open next to it once you already know why.
 
-Every code sample in the book is compiled by Appa's test suite, and the quick reference is checked against the compiler itself, so the docs cannot silently rot.
+Every code sample in the book is parsed by Appa's test suite, and the quick reference is checked against the compiler itself, so the docs cannot silently rot.
 
 
 ## Editor Support
@@ -286,7 +287,7 @@ An **environment** is the binding layer between Gata and the thing that actually
 
 ## Examples
 
-The [`examples/`](examples/) directory holds complete, buildable projects instead of isolated snippets, each one a real `.gconf`, `env.g` and `src/` tree that you can drop into `appa run` as-is. They range from a minimal serial program, through the framebuffer and keyboard paths, to multi-threaded programs that exercise most of the language at once.
+The [`examples/`](examples/) directory holds complete, buildable projects instead of isolated snippets, each one a real `.gconf`, `env.g` and `src/` tree. All but one boot as-is with `appa run`. They range from small framebuffer and keyboard programs to multi-threaded ones that exercise most of the language at once. The exception is `rpn`, a Hosted program: `appa build` writes its C to `transpilation/` for your system compiler.
 
 ```bash
 cd examples/<name>
@@ -306,6 +307,7 @@ docs/               The book, the quick reference and the libgata manual pages
 envs/               Environment files, one per target
 editors/vscode/     The VS Code extension and its language server
 examples/           Complete example projects
+selfhost/           Appa ported to Gata (a pinned demonstration, not maintained)
 ```
 
 ### Working on the Language

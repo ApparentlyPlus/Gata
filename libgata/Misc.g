@@ -34,7 +34,7 @@ module Misc {
         }
 
         Console.SetColor(5, 0); // magenta on black
-        let String versionLine = "G a t O S   K e r n e l  v2.1.0";
+        let String versionLine = "G a t O S   K e r n e l  v2.3.0";
         Console.NewLine();
         PrintCentered(versionLine, screenWidth, versionLine.Length());
         Console.NewLine();
