@@ -2,6 +2,8 @@
 
 **appa-in-C (GCC −O3) against appa-in-.NET (NativeAOT): where the time goes, and why**
 
+Author: u/ApparentlyPlus & Claude Opus 5.5
+
 Measured 2026-11-08 · AMD Ryzen 9 5900X, performance governor, idle machine, warm page cache
 GCC 16.1.1 · .NET 10 NativeAOT (`OptimizationPreference=Speed`, invariant globalization) · hyperfine 1.20 · perf 7.1.8
 
