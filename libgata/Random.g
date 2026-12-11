@@ -73,8 +73,8 @@ class Random {
      */
     public int func NextRange(int lo, int hi) {
         if (hi <= lo) { return lo; }
-        let span = (hi - lo) as uint64;
-        return lo + ((self.NextU64() % span) as int);
+        let span = ((hi as int64) - (lo as int64)) as uint64;
+        return ((lo as int64) + ((self.NextU64() % span) as int64)) as int;
     }
 
     /*
