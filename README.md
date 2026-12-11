@@ -347,6 +347,7 @@ Once the thesis is complete, I might consider opening it up for contributions, b
 
 Here, AI agents are (were?) used almost exclusively for testing and for components that aren't critical to the project. You don't have to take my word for it either, because those files say so themselves: their header credits the model, next to my handle wherever we wrote it together. In this repository, that's:
 
+- The documentation under [`docs/`](./docs/): the book, the Libgata Reference and the Quick Reference (with Claude Opus 5.5)
 - The self-hosting benchmark report, [`selfhost/Benchmark.md`](./selfhost/Benchmark.md) (with Claude Opus 5.5)
 
 Where they really shine, though, is bug fixing. Sometimes an agent stumbles on a bug while cross checking my code, sometimes I find one and hand it over, and sometimes it uncovers ways my code could break that I would never in a million years have thought of myself. Whichever it is, a fix only ever repairs existing functionality and never adds anything new. Every single one goes through me before it makes it into the repos. Some get tweaked, some get turned down, and the rest go in without attribution. They're usually small, and by the time they land, I've checked them and they're as much mine as the code around them.

@@ -1,5 +1,7 @@
 # Libgata Reference
 
+Author: u/ApparentlyPlus & Claude Opus 5.5
+
 Manual pages for `libgata`, the Gata standard library. Section 3 covers library calls and section 7 is the overview.
 
 The language itself is documented in [The Gata Programming Language](The%20Gata%20Programming%20Language.md).

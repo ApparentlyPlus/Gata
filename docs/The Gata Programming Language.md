@@ -6,6 +6,8 @@
 
 <h1 align="center">The Gata Programming Language</h1>
 
+<p align="center">Author: u/ApparentlyPlus & Claude Opus 5.5</p>
+
 Welcome to Gata!
 
 I built this language because the road to a working kernel is messy, full of rabbit holes, and rarely well-documented — and almost none of that mess is the part you actually wanted to write. Before you get to a scheduler, or a memory manager, or whatever idea sent you down this path in the first place, you owe the machine a cross-compiler, a linker script, a boot sequence and a build system. By the time the screen prints a character, you have mostly been maintaining a build.
